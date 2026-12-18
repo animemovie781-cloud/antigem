@@ -34,6 +34,8 @@ import com.example.gemini.data.remote.dto.InstalledPluginDto
 import com.example.gemini.data.remote.dto.SkillDefinitionDto
 import com.example.gemini.theme.*
 import com.example.gemini.ui.components.MarkdownContent
+import com.example.gemini.domain.model.AgentKind
+import com.example.gemini.ui.components.AgyAccent
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -61,6 +63,8 @@ fun SkillsAndPluginsSubScreen(
 ) {
     var selectedTab by remember { mutableIntStateOf(0) } // 0: Skills, 1: Installed Plugins, 2: Google Marketplace
     var selectedSkillForDetail by remember { mutableStateOf<SkillDefinitionDto?>(null) }
+    var showSkillsFromGitHub by remember { mutableStateOf(false) }
+    var showPluginFromGitHub by remember { mutableStateOf(false) }
 
     LaunchedEffect(Unit) {
         onRefreshSkills()
@@ -163,27 +167,39 @@ fun SkillsAndPluginsSubScreen(
 
             // Tab Content
             when (selectedTab) {
-                0 -> SkillsTabView(
-                    skills = skills,
-                    isLoading = isSkillsLoading,
-                    filterScope = skillsFilterScope,
-                    onSetScope = onSetSkillsFilterScope,
-                    onRefresh = onRefreshSkills,
-                    onSkillClick = { selectedSkillForDetail = it }
-                )
-                1 -> InstalledPluginsTabView(
-                    plugins = installedPlugins,
-                    isLoading = isInstalledPluginsLoading,
-                    deletingPluginId = deletingPluginId,
-                    onRefresh = onRefreshInstalledPlugins,
-                    onDeletePlugin = onDeletePlugin,
-                    onSkillClick = { skillName ->
-                        val matching = skills.find { it.name.equals(skillName, ignoreCase = true) }
-                        if (matching != null) {
-                            selectedSkillForDetail = matching
+                0 -> Column(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    GitHubActionRow(
+                        "Add skills from GitHub", "Pick skills from any repository; update or remove the ones you added",
+                        "From GitHub", AgyAccent
+                    ) { showSkillsFromGitHub = true }
+                    SkillsTabView(
+                        skills = skills,
+                        isLoading = isSkillsLoading,
+                        filterScope = skillsFilterScope,
+                        onSetScope = onSetSkillsFilterScope,
+                        onRefresh = onRefreshSkills,
+                        onSkillClick = { selectedSkillForDetail = it }
+                    )
+                }
+                1 -> Column(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    GitHubActionRow(
+                        "Install a plugin from GitHub", "Antigravity or Claude Code plugins, with agy's own installer",
+                        "From GitHub", AgyAccent
+                    ) { showPluginFromGitHub = true }
+                    InstalledPluginsTabView(
+                        plugins = installedPlugins,
+                        isLoading = isInstalledPluginsLoading,
+                        deletingPluginId = deletingPluginId,
+                        onRefresh = onRefreshInstalledPlugins,
+                        onDeletePlugin = onDeletePlugin,
+                        onSkillClick = { skillName ->
+                            val matching = skills.find { it.name.equals(skillName, ignoreCase = true) }
+                            if (matching != null) {
+                                selectedSkillForDetail = matching
+                            }
                         }
-                    }
-                )
+                    )
+                }
                 2 -> GooglePluginsStoreTabView(
                     catalog = googlePlugins,
                     isLoading = isGooglePluginsLoading,
@@ -194,6 +210,20 @@ fun SkillsAndPluginsSubScreen(
                 )
             }
         }
+    }
+
+    if (showSkillsFromGitHub) {
+        AgentSkillsDialog(AgentKind.AGY, AgyAccent, "Antigravity skills") {
+            showSkillsFromGitHub = false
+            onRefreshSkills()
+        }
+    }
+    if (showPluginFromGitHub) {
+        AgyGitHubPluginDialog(
+            accent = AgyAccent,
+            onInstalled = { onRefreshInstalledPlugins(); onRefreshSkills() },
+            onDismiss = { showPluginFromGitHub = false }
+        )
     }
 
     // Detail Dialog for Skill Markdown
@@ -276,9 +306,14 @@ private fun SkillsTabView(
                 )
             }
         } else {
+            val listState = androidx.compose.foundation.lazy.rememberLazyListState()
+            val bounce = com.example.gemini.ui.components.rememberBouncyLazyScroll(listState)
             LazyColumn(
-                modifier = Modifier.weight(1f).fillMaxWidth(),
-                verticalArrangement = Arrangement.spacedBy(10.dp)
+                state = listState,
+                modifier = Modifier.weight(1f).fillMaxWidth().then(bounce.modifier),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+                userScrollEnabled = bounce.userScrollEnabled,
+                overscrollEffect = bounce.overscrollEffect
             ) {
                 items(skills, key = { it.path.ifBlank { it.name } }) { skill ->
                     SkillItemCard(skill = skill, onClick = { onSkillClick(skill) })
@@ -297,7 +332,7 @@ private fun SkillItemCard(
         "DISCOVERY_CATEGORY_BUILTIN" -> ClaudeTerracotta
         "DISCOVERY_CATEGORY_INSTALLED" -> GeminiBlue
         "DISCOVERY_CATEGORY_WORKSPACE" -> QuotaGreen
-        else -> Color(0xFF9C27B0)
+        else -> com.example.gemini.theme.AppColors.accentAlt
     }
 
     val categoryBadgeText = when (skill.discoveryCategory) {
@@ -469,9 +504,14 @@ private fun InstalledPluginsTabView(
                 Text("No plugin bundles installed in ~/.gemini/config/plugins/.", fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f))
             }
         } else {
+            val listState = androidx.compose.foundation.lazy.rememberLazyListState()
+            val bounce = com.example.gemini.ui.components.rememberBouncyLazyScroll(listState)
             LazyColumn(
-                modifier = Modifier.weight(1f).fillMaxWidth(),
-                verticalArrangement = Arrangement.spacedBy(10.dp)
+                state = listState,
+                modifier = Modifier.weight(1f).fillMaxWidth().then(bounce.modifier),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+                userScrollEnabled = bounce.userScrollEnabled,
+                overscrollEffect = bounce.overscrollEffect
             ) {
                 items(plugins, key = { it.name }) { plugin ->
                     InstalledPluginCard(
@@ -708,9 +748,14 @@ private fun GooglePluginsStoreTabView(
                 Text("No official Google plugins catalog available.", fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f))
             }
         } else {
+            val listState = androidx.compose.foundation.lazy.rememberLazyListState()
+            val bounce = com.example.gemini.ui.components.rememberBouncyLazyScroll(listState)
             LazyColumn(
-                modifier = Modifier.weight(1f).fillMaxWidth(),
-                verticalArrangement = Arrangement.spacedBy(10.dp)
+                state = listState,
+                modifier = Modifier.weight(1f).fillMaxWidth().then(bounce.modifier),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+                userScrollEnabled = bounce.userScrollEnabled,
+                overscrollEffect = bounce.overscrollEffect
             ) {
                 items(catalog, key = { it.plugin?.uid ?: "" }) { item ->
                     val p = item.plugin ?: return@items

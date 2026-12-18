@@ -34,6 +34,7 @@ import com.termux.terminal.TerminalSession
 import com.termux.view.TerminalView
 import com.termux.view.TerminalViewClient
 import java.util.UUID
+import kotlinx.coroutines.flow.first
 
 data class IdeExecutionRequest(
     val id: String = UUID.randomUUID().toString(),
@@ -59,25 +60,59 @@ fun IdeExecutionRunnerSheet(
     var ctrlState by remember { mutableStateOf(IdeKeyModifierState.OFF) }
     var altState by remember { mutableStateOf(IdeKeyModifierState.OFF) }
 
+    // Remote mode: the command runs on the server, in its own tmux session reached over SSH (a PC in use only when it
+    // allows a shell for this phone; otherwise here)
+    val remoteRun = com.example.gemini.data.preferences.AuthPreferences.remoteShell
+    val runSessionName = remember(sessionKey) { "antigem-run-" + UUID.randomUUID().toString().take(8) }
+
     val ptySession = remember(sessionKey) {
         val displayCmd = request.command
         val escapedCmd = displayCmd.replace("\\", "\\\\").replace("\"", "\\\"").replace("$", "\\$")
         val wrappedCmd = "echo -e \"\\033[1;32m▶ $escapedCmd\\033[0m\"; $displayCmd"
-        LocalPtySession(
-            id = "ide_run_${UUID.randomUUID()}",
-            initialTitle = request.profileName,
-            context = context,
-            forceShell = "bash",
-            initialWorkingDir = request.workingDir,
-            initialCommand = wrappedCmd
-        )
+        if (remoteRun) {
+            val prefs = com.example.gemini.data.preferences.AuthPreferences(context)
+            val (host, port, user, pass) = kotlinx.coroutines.runBlocking(kotlinx.coroutines.Dispatchers.IO) {
+                listOf(
+                    prefs.termuxSshHost.first(), prefs.termuxSshPort.first().toString(),
+                    prefs.termuxSshUser.first(), prefs.termuxSshPass.first()
+                )
+            }
+            val dir = request.workingDir?.takeIf { it.isNotBlank() }
+            val cdPart = if (dir != null) "cd '" + dir.replace("'", "'\\''") + "' 2>/dev/null; " else ""
+            LocalPtySession(
+                id = "ide_run_${UUID.randomUUID()}",
+                initialTitle = request.profileName,
+                context = context,
+                isSsh = true,
+                sshHost = host,
+                sshPort = port.toIntOrNull() ?: 22,
+                sshUser = user,
+                sshPass = pass,
+                tmuxSessionName = runSessionName,
+                initialCommand = cdPart + wrappedCmd
+            )
+        } else {
+            LocalPtySession(
+                id = "ide_run_${UUID.randomUUID()}",
+                initialTitle = request.profileName,
+                context = context,
+                forceShell = "bash",
+                initialWorkingDir = request.workingDir,
+                initialCommand = wrappedCmd
+            )
+        }
     }
 
     val isExited by ptySession.isExited.collectAsState()
 
     DisposableEffect(ptySession) {
         onDispose {
-            closeWithChildren(ptySession)
+            if (remoteRun) {
+                ptySession.close()
+                com.example.gemini.data.remote.RemoteServerManager.killTmuxSession(runSessionName)
+            } else {
+                closeWithChildren(ptySession)
+            }
         }
     }
 
@@ -113,7 +148,7 @@ fun IdeExecutionRunnerSheet(
     }
 
     Surface(
-        color = Color(0xFF141418),
+        color = com.example.gemini.theme.AppColors.editorBg,
         modifier = modifier.fillMaxSize()
     ) {
         Column(
@@ -125,8 +160,8 @@ fun IdeExecutionRunnerSheet(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 modifier = Modifier
                     .fillMaxWidth()
-                    .background(Color(0xFF1E1E24))
-                    .border(BorderStroke(0.5.dp, Color(0xFF2E2E38)))
+                    .background(com.example.gemini.theme.AppColors.editorPanel)
+                    .border(BorderStroke(0.5.dp, com.example.gemini.theme.AppColors.editorBorder))
                     .padding(horizontal = 12.dp, vertical = 8.dp)
             ) {
                 Row(
@@ -138,7 +173,7 @@ fun IdeExecutionRunnerSheet(
                         modifier = Modifier
                             .size(10.dp)
                             .clip(CircleShape)
-                            .background(if (!isExited) Color(0xFF4CAF50) else Color(0xFFEF4444))
+                            .background(if (!isExited) com.example.gemini.theme.AppColors.success else com.example.gemini.theme.AppColors.danger)
                     )
 
                     Column {
@@ -155,7 +190,7 @@ fun IdeExecutionRunnerSheet(
                             fontSize = 11.sp,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
-                            color = if (!isExited) Color(0xFF4CAF50) else Color(0xFFEF4444)
+                            color = if (!isExited) com.example.gemini.theme.AppColors.success else com.example.gemini.theme.AppColors.danger
                         )
                     }
                 }
@@ -194,7 +229,7 @@ fun IdeExecutionRunnerSheet(
                         Icon(
                             imageVector = Icons.Default.Stop,
                             contentDescription = "Stop",
-                            tint = if (!isExited) Color(0xFFEF4444) else Color.DarkGray,
+                            tint = if (!isExited) com.example.gemini.theme.AppColors.danger else Color.DarkGray,
                             modifier = Modifier.size(18.dp)
                         )
                     }
@@ -237,7 +272,7 @@ fun IdeExecutionRunnerSheet(
                 modifier = Modifier
                     .weight(1f)
                     .fillMaxWidth()
-                    .background(Color(0xFF0F0F12))
+                    .background(com.example.gemini.theme.AppColors.terminalBg)
                     .padding(horizontal = 4.dp, vertical = 2.dp)
             ) {
                 key(sessionKey) {
@@ -363,8 +398,8 @@ fun IdeExecutionRunnerSheet(
 
             // Bottom Extra Keys Bar (Quick access to terminal navigation)
             Surface(
-                color = Color(0xFF141418),
-                border = BorderStroke(0.5.dp, Color(0xFF26262E)),
+                color = com.example.gemini.theme.AppColors.editorBg,
+                border = BorderStroke(0.5.dp, com.example.gemini.theme.AppColors.editorBorder),
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Row(
@@ -421,30 +456,8 @@ fun IdeExecutionRunnerSheet(
     }
 }
 
-/**
- * LocalPtySession.close() only kills the shell, so anything the command started (servers, background jobs) would keep
- * running. The process tree is read from /proc before the shell dies, since its children are re-parented after.
- */
-private fun closeWithChildren(session: LocalPtySession) {
-    val rootPid = runCatching { session.terminalSession.pid }.getOrDefault(0)
-    if (rootPid > 0) {
-        val children = mutableMapOf<Int, MutableList<Int>>()
-        java.io.File("/proc").listFiles()?.forEach { dir ->
-            val pid = dir.name.toIntOrNull() ?: return@forEach
-            val stat = runCatching { java.io.File(dir, "stat").readText() }.getOrNull() ?: return@forEach
-            val ppid = stat.substringAfterLast(')').trim().split(' ').getOrNull(1)?.toIntOrNull() ?: return@forEach
-            children.getOrPut(ppid) { mutableListOf() }.add(pid)
-        }
-        val queue = ArrayDeque(listOf(rootPid))
-        while (queue.isNotEmpty()) {
-            children[queue.removeFirst()]?.forEach { pid ->
-                runCatching { android.os.Process.sendSignal(pid, 9) }
-                queue.addLast(pid)
-            }
-        }
-    }
-    session.close()
-}
+/** Kills the command and everything it started (see RunManager.killTree). */
+private fun closeWithChildren(session: LocalPtySession) = com.example.gemini.data.run.RunManager.killTree(session)
 
 @Composable
 private fun IdeTermKey(
@@ -480,23 +493,23 @@ private fun IdeTermKey(
     }
 
     val backgroundColor = when {
-        isPressed -> Color(0xFF383844)
+        isPressed -> com.example.gemini.theme.AppColors.editorLine
         isLocked -> ClaudeTerracotta.copy(alpha = 0.5f)
         isActive -> ClaudeTerracotta.copy(alpha = 0.25f)
-        else -> Color(0xFF202028)
+        else -> com.example.gemini.theme.AppColors.editorPanel
     }
 
     val textColor = when {
         isPressed -> Color.White
         isLocked -> Color.White
         isActive -> ClaudeTerracotta
-        else -> Color(0xFFE2E2E6)
+        else -> com.example.gemini.theme.AppColors.editorText
     }
 
     val border = when {
         isLocked -> BorderStroke(1.dp, ClaudeTerracotta)
         isActive -> BorderStroke(0.5.dp, ClaudeTerracotta.copy(alpha = 0.5f))
-        else -> BorderStroke(0.5.dp, Color(0xFF32323E))
+        else -> BorderStroke(0.5.dp, com.example.gemini.theme.AppColors.editorBorder)
     }
 
     Surface(

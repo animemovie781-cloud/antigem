@@ -22,11 +22,18 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material.icons.Icons
+import kotlinx.coroutines.delay
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.material.icons.outlined.FolderOpen
+import androidx.compose.material.icons.outlined.AddComment
 import androidx.compose.material.icons.automirrored.filled.CallSplit
 import androidx.compose.material.icons.automirrored.outlined.Login
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.outlined.Archive
+import androidx.compose.material.icons.outlined.Unarchive
+import androidx.compose.material.icons.outlined.Apps
 import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.KeyboardArrowUp
@@ -37,12 +44,14 @@ import androidx.compose.material.icons.filled.PowerSettingsNew
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material.icons.outlined.ChatBubbleOutline
+import androidx.compose.material.icons.outlined.Cloud
 import androidx.compose.material.icons.outlined.Public
 import com.example.gemini.ui.components.AppToastHelper
 import com.example.gemini.ui.components.ChatToastType
 import android.widget.Toast
 import androidx.compose.material.icons.outlined.ContentCopy
 import androidx.compose.material.icons.outlined.Settings
+import androidx.compose.material.icons.outlined.Palette
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -92,6 +101,9 @@ fun ChatHistoryDrawer(
     isAuthBusy: Boolean = false,
     groupByWorkspace: Boolean = false,
     onToggleGroupByWorkspace: (Boolean) -> Unit = {},
+    /** Archive view: only archived chats are listed (otherwise only the others). */
+    showArchived: Boolean = false,
+    onToggleShowArchived: (Boolean) -> Unit = {},
     onRetry: () -> Unit = {},
     onSelectConversation: (String) -> Unit,
     onNewChat: () -> Unit,
@@ -100,6 +112,10 @@ fun ChatHistoryDrawer(
     onTerminateInstance: (String) -> Unit = {},
     onSearchQueryChange: (String) -> Unit = {},
     onOpenSettings: () -> Unit,
+    /** Opens the floating theme picker (a palette button next to Settings; hidden when null). */
+    onOpenThemes: (() -> Unit)? = null,
+    /** Connect to PC's button next to Themes (only while the feature is on; null hides it). */
+    pcButton: (@Composable () -> Unit)? = null,
     onLogin: () -> Unit = {},
     onLogout: () -> Unit = {},
     onCheckAuth: () -> Unit = {},
@@ -110,6 +126,12 @@ fun ChatHistoryDrawer(
     /** Antigravity runs: its hub start-up and first sync drive the list's loading states. */
     agyEnabled: Boolean = true,
     claudeActions: ClaudeDrawerActions? = null,
+    /** Jarvis (voice mode) is on: the filter row gets a Jarvis chip listing Jarvis' hidden chats. */
+    jarvisEnabled: Boolean = false,
+    jarvisConversations: List<Conversation> = emptyList(),
+    /** Starts a Jarvis text chat (the command center) with that agent, or Jarvis' own agent for null. */
+    onNewJarvisChat: ((com.example.gemini.domain.model.AgentKind?) -> Unit)? = null,
+    enabledAgents: Set<com.example.gemini.domain.model.AgentKind> = emptySet(),
     modifier: Modifier = Modifier
 ) {
     var searchQuery by remember { mutableStateOf("") }
@@ -133,9 +155,35 @@ fun ChatHistoryDrawer(
     val context = LocalContext.current
 
     var agentFilter by remember { mutableStateOf<com.example.gemini.domain.model.AgentKind?>(null) }
-    val hasBothAgents = remember(conversations) { conversations.map { it.agent }.distinct().size > 1 }
-    val filtered = remember(conversations, searchQuery, agentFilter) {
-        val byAgent = agentFilter?.let { a -> conversations.filter { it.agent == a } } ?: conversations
+    val visibleAgents = remember(enabledAgents, conversations) {
+        val base = if (enabledAgents.isNotEmpty()) enabledAgents else conversations.map { it.agent }.distinct().toSet()
+        com.example.gemini.domain.model.AgentKind.entries.filter { it in base }
+    }
+    val showFilterBar = (visibleAgents.size + if (jarvisEnabled) 1 else 0) > 1
+    if (agentFilter != null && agentFilter !in visibleAgents) agentFilter = null
+    var jarvisFilter by remember { mutableStateOf(false) }
+    if (!jarvisEnabled && jarvisFilter) jarvisFilter = false
+    val jarvisIds = remember(jarvisConversations) { jarvisConversations.map { it.id }.toSet() }
+    // archived chats, sub-agent chats included when a parent up the chain is archived (they move with it)
+    val archivedIds = remember(conversations, jarvisConversations) {
+        val byId = (conversations + jarvisConversations).associateBy { it.id }
+        fun isArchived(c: Conversation): Boolean {
+            var cur: Conversation? = c
+            var hops = 0
+            while (cur != null && hops++ < 32) {
+                if (cur.archived) return true
+                val p = cur.parentConversationId
+                if (p == null || p == cur.id) return false
+                cur = byId[p]
+            }
+            return false
+        }
+        byId.values.filter(::isArchived).map { it.id }.toSet()
+    }
+    val filtered = remember(conversations, jarvisConversations, searchQuery, agentFilter, jarvisFilter, showArchived, archivedIds) {
+        val byAgent = (if (jarvisFilter) jarvisConversations
+        else agentFilter?.let { a -> conversations.filter { it.agent == a } } ?: conversations)
+            .filter { (it.id in archivedIds) == showArchived }
         if (searchQuery.isBlank()) byAgent
         else byAgent.filter {
             it.title.contains(searchQuery, ignoreCase = true) ||
@@ -575,265 +623,229 @@ fun ChatHistoryDrawer(
                 .fillMaxSize()
                 .padding(16.dp)
         ) {
-            // Top Action Row: New Chat + Workspace Folders Toggle + Search Toggle
+            // ---------------- header: brand on the left, power + new chat on the right ----------------
             Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(start = 2.dp, top = 2.dp),
+                verticalAlignment = Alignment.CenterVertically
             ) {
-                // New Chat Button
-                Button(
-                    onClick = {
+                Text(
+                    text = "AntiGem",
+                    fontSize = 19.sp,
+                    fontWeight = FontWeight.Bold,
+                    letterSpacing = (-0.3).sp,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    modifier = Modifier.weight(1f)
+                )
+
+                @Composable
+                fun HeaderIcon(icon: androidx.compose.ui.graphics.vector.ImageVector, description: String, active: Boolean, onClick: () -> Unit) {
+                    Box(
+                        modifier = Modifier
+                            .size(36.dp)
+                            .clip(CircleShape)
+                            .background(if (active) ClaudeTerracotta.copy(alpha = 0.14f) else Color.Transparent)
+                            .clickable(onClick = onClick),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = icon,
+                            contentDescription = description,
+                            tint = if (active) ClaudeTerracotta else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.75f),
+                            modifier = Modifier.size(19.dp)
+                        )
+                    }
+                }
+                HeaderIcon(Icons.Default.Search, "Search", isSearchActive || searchQuery.isNotBlank()) {
+                    isSearchActive = !isSearchActive
+                    if (!isSearchActive) {
                         searchQuery = ""
-                        isSearchActive = false
-                        scope.launch {
-                            try {
-                                listState.scrollToItem(0)
-                            } catch (_: Exception) {
-                            }
-                        }
-                        onNewChat()
-                    },
+                        onSearchQueryChange("")
+                    }
+                }
+                HeaderIcon(
+                    if (groupByWorkspace) Icons.Default.Folder else Icons.Outlined.FolderOpen,
+                    if (groupByWorkspace) "Disable Workspace Grouping" else "Group by Workspace",
+                    groupByWorkspace
+                ) { onToggleGroupByWorkspace(!groupByWorkspace) }
+                HeaderIcon(
+                    Icons.Outlined.Archive,
+                    if (showArchived) "Show Chats" else "Show Archived Chats",
+                    showArchived
+                ) { onToggleShowArchived(!showArchived) }
+
+                // Exit app: quiet until pressed (it asks first)
+                Box(
                     modifier = Modifier
-                        .weight(1f)
-                        .height(36.dp),
-                    shape = RoundedCornerShape(10.dp),
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = ClaudeTerracotta,
-                        contentColor = Color.White
-                    ),
-                    elevation = ButtonDefaults.buttonElevation(defaultElevation = 0.dp),
-                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp)
+                        .size(36.dp)
+                        .clip(CircleShape)
+                        .clickable { showExitConfirmDialog = true },
+                    contentAlignment = Alignment.Center
                 ) {
                     Icon(
-                        imageVector = Icons.Default.Add,
-                        contentDescription = "New Chat",
-                        tint = Color.White,
-                        modifier = Modifier.size(16.dp)
+                        imageVector = Icons.Default.PowerSettingsNew,
+                        contentDescription = "Exit App",
+                        tint = MaterialTheme.colorScheme.error.copy(alpha = 0.75f),
+                        modifier = Modifier.size(19.dp)
                     )
-                    Spacer(modifier = Modifier.width(5.dp))
-                    Text(
-                        text = "New Chat",
-                        fontWeight = FontWeight.SemiBold,
-                        color = Color.White,
-                        fontSize = 13.5.sp
-                    )
-                }
-
-                // Power / Exit App Button
-                Surface(
-                    onClick = { showExitConfirmDialog = true },
-                    modifier = Modifier.size(36.dp),
-                    shape = RoundedCornerShape(10.dp),
-                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
-                    border = BorderStroke(
-                        1.dp,
-                        MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.2f)
-                    )
-                ) {
-                    Box(contentAlignment = Alignment.Center) {
-                        Icon(
-                            imageVector = Icons.Default.PowerSettingsNew,
-                            contentDescription = "Exit App",
-                            tint = MaterialTheme.colorScheme.error.copy(alpha = 0.85f),
-                            modifier = Modifier.size(17.dp)
-                        )
-                    }
-                }
-
-                // Workspace Folder Grouping Toggle Button
-                Surface(
-                    onClick = { onToggleGroupByWorkspace(!groupByWorkspace) },
-                    modifier = Modifier.size(36.dp),
-                    shape = RoundedCornerShape(10.dp),
-                    color = if (groupByWorkspace) ClaudeTerracotta.copy(alpha = 0.14f) else MaterialTheme.colorScheme.surfaceVariant.copy(
-                        alpha = 0.5f
-                    ),
-                    border = BorderStroke(
-                        1.dp,
-                        if (groupByWorkspace) ClaudeTerracotta.copy(alpha = 0.45f)
-                        else MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.2f)
-                    )
-                ) {
-                    Box(contentAlignment = Alignment.Center) {
-                        Icon(
-                            imageVector = Icons.Default.Folder,
-                            contentDescription = if (groupByWorkspace) "Disable Workspace Grouping" else "Group by Workspace",
-                            tint = if (groupByWorkspace) ClaudeTerracotta else MaterialTheme.colorScheme.onSurfaceVariant.copy(
-                                alpha = 0.8f
-                            ),
-                            modifier = Modifier.size(17.dp)
-                        )
-                    }
-                }
-
-                // Search Toggle Button
-                Surface(
-                    onClick = {
-                        isSearchActive = !isSearchActive
-                        if (!isSearchActive) {
-                            searchQuery = ""
-                            onSearchQueryChange("")
-                        }
-                    },
-                    modifier = Modifier.size(36.dp),
-                    shape = RoundedCornerShape(10.dp),
-                    color = if (isSearchActive || searchQuery.isNotBlank()) ClaudeTerracotta.copy(alpha = 0.14f) else MaterialTheme.colorScheme.surfaceVariant.copy(
-                        alpha = 0.5f
-                    ),
-                    border = BorderStroke(
-                        1.dp,
-                        if (isSearchActive || searchQuery.isNotBlank()) ClaudeTerracotta.copy(alpha = 0.45f)
-                        else MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.2f)
-                    )
-                ) {
-                    Box(contentAlignment = Alignment.Center) {
-                        Icon(
-                            imageVector = Icons.Default.Search,
-                            contentDescription = "Search",
-                            tint = if (isSearchActive || searchQuery.isNotBlank()) ClaudeTerracotta else MaterialTheme.colorScheme.onSurfaceVariant.copy(
-                                alpha = 0.8f
-                            ),
-                            modifier = Modifier.size(17.dp)
-                        )
-                    }
                 }
             }
 
-            // breathing room between the header actions and the list
-            Spacer(modifier = Modifier.height(12.dp))
-
-            // Inline Search Bar (Smooth, no text clipping, auto-expandable)
+            // ---------------- search field: only after tapping the header's search icon ----------------
+            val searchFocus = remember { androidx.compose.ui.focus.FocusRequester() }
+            LaunchedEffect(isSearchActive) {
+                if (isSearchActive) runCatching { delay(120); searchFocus.requestFocus() }
+            }
             AnimatedVisibility(
                 visible = isSearchActive || searchQuery.isNotBlank(),
                 enter = expandVertically() + fadeIn(),
                 exit = shrinkVertically() + fadeOut()
             ) {
-                Column(modifier = Modifier.padding(bottom = 8.dp)) {
-                    Surface(
-                        shape = RoundedCornerShape(10.dp),
-                        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
-                        border = BorderStroke(
-                            1.dp,
-                            if (searchQuery.isNotBlank()) ClaudeTerracotta.copy(alpha = 0.5f)
-                            else MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.25f)
-                        ),
-                        modifier = Modifier.fillMaxWidth()
+                Surface(
+                    shape = RoundedCornerShape(14.dp),
+                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
+                    border = BorderStroke(
+                        1.dp,
+                        if (searchQuery.isNotBlank()) ClaudeTerracotta.copy(alpha = 0.5f)
+                        else MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.18f)
+                    ),
+                    modifier = Modifier
+                        .padding(top = 10.dp)
+                        .fillMaxWidth()
+                        .height(40.dp)
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .padding(start = 12.dp, end = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Row(
+                        Icon(
+                            imageVector = Icons.Default.Search,
+                            contentDescription = null,
+                            tint = if (searchQuery.isNotBlank()) ClaudeTerracotta else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.65f),
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        BasicTextField(
+                            value = searchQuery,
+                            onValueChange = {
+                                searchQuery = it
+                                onSearchQueryChange(it)
+                            },
+                            singleLine = true,
+                            textStyle = TextStyle(
+                                color = MaterialTheme.colorScheme.onSurface,
+                                fontSize = 14.sp,
+                                lineHeight = 18.sp
+                            ),
+                            cursorBrush = SolidColor(ClaudeTerracotta),
                             modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = 10.dp, vertical = 9.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Icon(
-                                imageVector = Icons.Default.Search,
-                                contentDescription = null,
-                                tint = if (searchQuery.isNotBlank()) ClaudeTerracotta else MaterialTheme.colorScheme.onSurfaceVariant.copy(
-                                    alpha = 0.7f
-                                ),
-                                modifier = Modifier.size(16.dp)
-                            )
-                            Spacer(modifier = Modifier.width(8.dp))
-                            BasicTextField(
-                                value = searchQuery,
-                                onValueChange = {
-                                    searchQuery = it
-                                    onSearchQueryChange(it)
-                                },
-                                singleLine = true,
-                                textStyle = TextStyle(
-                                    color = MaterialTheme.colorScheme.onSurface,
-                                    fontSize = 13.5.sp,
-                                    lineHeight = 18.sp
-                                ),
-                                cursorBrush = SolidColor(ClaudeTerracotta),
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .padding(vertical = 1.dp),
-                                decorationBox = { innerTextField ->
+                                .weight(1f)
+                                .focusRequester(searchFocus),
+                            decorationBox = { innerTextField ->
+                                Box(contentAlignment = Alignment.CenterStart) {
                                     if (searchQuery.isEmpty()) {
                                         Text(
-                                            text = "Search chat titles...",
-                                            fontSize = 13.sp,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.6f)
+                                            text = "Search chats",
+                                            fontSize = 14.sp,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.55f)
                                         )
                                     }
                                     innerTextField()
                                 }
-                            )
-                            if (searchQuery.isNotEmpty()) {
-                                IconButton(
-                                    onClick = {
-                                        searchQuery = ""
-                                        onSearchQueryChange("")
-                                    },
-                                    modifier = Modifier.size(22.dp)
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Default.Close,
-                                        contentDescription = "Clear",
-                                        tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
-                                        modifier = Modifier.size(14.dp)
-                                    )
-                                }
                             }
-                            // Deep search modal button
+                        )
+                        if (searchQuery.isNotEmpty()) {
                             IconButton(
-                                onClick = { showFullSearchDialog = true },
-                                modifier = Modifier.size(24.dp)
+                                onClick = {
+                                    searchQuery = ""
+                                    onSearchQueryChange("")
+                                },
+                                modifier = Modifier.size(32.dp)
                             ) {
                                 Icon(
-                                    imageVector = Icons.Default.Tune,
-                                    contentDescription = "Advanced Search",
-                                    tint = ClaudeTerracotta,
+                                    imageVector = Icons.Default.Close,
+                                    contentDescription = "Clear",
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
                                     modifier = Modifier.size(16.dp)
                                 )
                             }
                         }
-                    }
-
-                    if (searchQuery.isNotBlank()) {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = 4.dp, vertical = 4.dp),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
+                        // Deep search (message contents, filters)
+                        IconButton(
+                            onClick = { showFullSearchDialog = true },
+                            modifier = Modifier.size(34.dp)
                         ) {
-                            Text(
-                                text = "${filtered.size} chat${if (filtered.size != 1) "s" else ""} found",
-                                fontSize = 11.sp,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f)
-                            )
-                            Text(
-                                text = "Advanced Search ›",
-                                fontSize = 11.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                color = ClaudeTerracotta,
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(4.dp))
-                                    .clickable { showFullSearchDialog = true }
-                                    .padding(horizontal = 4.dp, vertical = 2.dp)
+                            Icon(
+                                imageVector = Icons.Default.Tune,
+                                contentDescription = "Advanced Search",
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.75f),
+                                modifier = Modifier.size(17.dp)
                             )
                         }
                     }
                 }
             }
 
-            if (hasBothAgents || agentFilter != null) {
+            // result count + shortcut to the deep search while filtering
+            AnimatedVisibility(
+                visible = searchQuery.isNotBlank(),
+                enter = expandVertically() + fadeIn(),
+                exit = shrinkVertically() + fadeOut()
+            ) {
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 12.dp, vertical = 2.dp),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        .padding(start = 6.dp, end = 2.dp, top = 6.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    listOf<Pair<com.example.gemini.domain.model.AgentKind?, String>>(
-                        null to "All",
-                        com.example.gemini.domain.model.AgentKind.AGY to "Antigravity",
-                        com.example.gemini.domain.model.AgentKind.CLAUDE to "Claude"
-                    ).forEach { (agent, label) ->
-                        val selected = agentFilter == agent
+                    Text(
+                        text = "${filtered.size} chat${if (filtered.size != 1) "s" else ""} found",
+                        fontSize = 11.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f)
+                    )
+                    Text(
+                        text = "Advanced Search ›",
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = ClaudeTerracotta,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(4.dp))
+                            .clickable { showFullSearchDialog = true }
+                            .padding(horizontal = 4.dp, vertical = 2.dp)
+                    )
+                }
+            }
+
+            // breathing room between the header and the list
+            Spacer(modifier = Modifier.height(10.dp))
+
+            if (showFilterBar) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 2.dp)
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    val allItems = buildList {
+                        add(null to "All")
+                        visibleAgents.forEach { agent ->
+                            val label = when (agent) {
+                                com.example.gemini.domain.model.AgentKind.AGY -> "Antigravity"
+                                com.example.gemini.domain.model.AgentKind.CLAUDE -> "Claude"
+                                com.example.gemini.domain.model.AgentKind.OPENCODE -> "OpenCode"
+                                com.example.gemini.domain.model.AgentKind.CODEX -> "Codex"
+                            }
+                            add(agent to label)
+                        }
+                    }
+                    allItems.forEach { (agent, label) ->
+                        val selected = !jarvisFilter && agentFilter == agent
                         val accent = agent?.accent() ?: ClaudeTerracotta
                         Text(
                             text = label,
@@ -843,11 +855,70 @@ fun ChatHistoryDrawer(
                             modifier = Modifier
                                 .clip(RoundedCornerShape(12.dp))
                                 .background(if (selected) accent.copy(alpha = 0.14f) else Color.Transparent)
-                                .clickable { agentFilter = agent }
+                                .clickable { jarvisFilter = false; agentFilter = agent }
                                 .padding(horizontal = 10.dp, vertical = 4.dp)
                         )
                     }
+                    if (jarvisEnabled) {
+                        val jarvisAccent = com.example.gemini.ui.jarvis.Cyan
+                        Row(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(if (jarvisFilter) jarvisAccent.copy(alpha = 0.14f) else Color.Transparent)
+                                .clickable { agentFilter = null; jarvisFilter = true }
+                                .padding(start = 7.dp, end = 10.dp, top = 3.dp, bottom = 3.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            com.example.gemini.ui.jarvis.JarvisBotIcon(15.dp, if (jarvisFilter) jarvisAccent else jarvisAccent.copy(alpha = 0.7f))
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text(
+                                text = "Jarvis",
+                                fontSize = 11.5.sp,
+                                fontWeight = if (jarvisFilter) FontWeight.SemiBold else FontWeight.Normal,
+                                color = if (jarvisFilter) jarvisAccent else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f)
+                            )
+                        }
+                    }
                 }
+            }
+
+            // archive view: say so, or the list looks like chats went missing
+            if (showArchived) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Icon(
+                        imageVector = Icons.Outlined.Archive,
+                        contentDescription = null,
+                        tint = ClaudeTerracotta,
+                        modifier = Modifier.size(15.dp)
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(
+                        text = "Archived chats · ${topLevelChats.size}",
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = ClaudeTerracotta,
+                        modifier = Modifier.weight(1f)
+                    )
+                    Text(
+                        text = "Back to chats",
+                        fontSize = 11.5.sp,
+                        color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f),
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(10.dp))
+                            .clickable { onToggleShowArchived(false) }
+                            .padding(horizontal = 8.dp, vertical = 3.dp)
+                    )
+                }
+            }
+
+            // the Jarvis tab: start a Jarvis text chat (a command center that leads teams of agents)
+            if (jarvisEnabled && jarvisFilter && onNewJarvisChat != null && !showArchived) {
+                JarvisNewChatRow(agents = visibleAgents, onNew = onNewJarvisChat)
             }
 
             val isEngineConnecting = agyEnabled && (systemConnectionState.status == com.example.gemini.data.remote.SystemStatus.STARTING ||
@@ -919,7 +990,12 @@ fun ChatHistoryDrawer(
                             contentAlignment = Alignment.TopCenter
                         ) {
                             Text(
-                                text = if (searchQuery.isNotBlank()) "No chats found matching \"$searchQuery\"" else "No recent chats",
+                                text = if (searchQuery.isNotBlank()) "No ${if (showArchived) "archived " else ""}chats found matching \"$searchQuery\""
+                                    else if (showArchived) "No archived chats. Archive a chat from its ⋮ menu to keep it here, out of the main list."
+                                    else if (jarvisFilter) "No Jarvis chats yet. Start one above: type a big job and Jarvis plans it, runs it with teams of agents and keeps going until it's done."
+                                    else "No recent chats",
+                                textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+                                modifier = Modifier.padding(horizontal = 24.dp),
                                 fontSize = 13.5.sp,
                                 color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.45f)
                             )
@@ -927,9 +1003,15 @@ fun ChatHistoryDrawer(
                     }
 
                     else -> {
+                        // iOS-style bounce at both ends, also when the chats fit and the list cannot scroll
+                        val chatListBounce = com.example.gemini.ui.components.rememberBouncyLazyScroll(listState)
                         LazyColumn(
                             state = listState,
-                            modifier = Modifier.fillMaxSize()
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .then(chatListBounce.modifier),
+                            userScrollEnabled = chatListBounce.userScrollEnabled,
+                            overscrollEffect = chatListBounce.overscrollEffect
                         ) {
                             if (!groupByWorkspace) {
                                 val visibleTree =
@@ -938,12 +1020,13 @@ fun ChatHistoryDrawer(
                                     val conv = item.conv
                                     val isSelected = conv.id == currentConversationId
                                     val activeInst = activeInstances.find { it.conversationId == conv.id }
-                                    val isActivelyRunning = conv.isRunning && (systemConnectionState.isHubOnline || conv.agent == com.example.gemini.domain.model.AgentKind.CLAUDE)
+                                    val isActivelyRunning = conv.isRunning && (systemConnectionState.isHubOnline || conv.agent != com.example.gemini.domain.model.AgentKind.AGY)
                                     val isScheduledOrBackground =
                                         systemConnectionState.isHubOnline && !isActivelyRunning && (conv.notFullyIdle || conv.hasActivity || activeInst != null)
 
                                     ChatHistoryItemRow(
                                         conv = conv,
+                                        isJarvis = conv.id in jarvisIds,
                                         isSelected = isSelected,
                                         activeInst = activeInst,
                                         isActivelyRunning = isActivelyRunning,
@@ -1047,12 +1130,13 @@ fun ChatHistoryDrawer(
                                         val conv = item.conv
                                         val isSelected = conv.id == currentConversationId
                                         val activeInst = activeInstances.find { it.conversationId == conv.id }
-                                        val isActivelyRunning = conv.isRunning && (systemConnectionState.isHubOnline || conv.agent == com.example.gemini.domain.model.AgentKind.CLAUDE)
+                                        val isActivelyRunning = conv.isRunning && (systemConnectionState.isHubOnline || conv.agent != com.example.gemini.domain.model.AgentKind.AGY)
                                         val isScheduledOrBackground =
                                             systemConnectionState.isHubOnline && !isActivelyRunning && (conv.notFullyIdle || conv.hasActivity || activeInst != null)
 
                                         ChatHistoryItemRow(
                                             conv = conv,
+                                            isJarvis = conv.id in jarvisIds,
                                             isSelected = isSelected,
                                             activeInst = activeInst,
                                             isActivelyRunning = isActivelyRunning,
@@ -1136,32 +1220,59 @@ fun ChatHistoryDrawer(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
-                // Settings on left
+                // Settings on left: icon only, same style as the Themes button next to it
                 Surface(
                     onClick = onOpenSettings,
                     shape = RoundedCornerShape(8.dp),
                     color = Color.Transparent,
-                    modifier = Modifier.weight(1f)
+                    modifier = Modifier.padding(end = 4.dp)
                 ) {
-                    Row(
-                        modifier = Modifier.padding(vertical = 8.dp, horizontal = 4.dp),
-                        verticalAlignment = Alignment.CenterVertically
+                    Icon(
+                        imageVector = Icons.Outlined.Settings,
+                        contentDescription = "Settings",
+                        tint = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.7f),
+                        modifier = Modifier.padding(8.dp).size(20.dp)
+                    )
+                }
+
+                // Themes: a floating picker over the sidebar and chat, to try themes and see them live
+                if (onOpenThemes != null) {
+                    Surface(
+                        onClick = onOpenThemes,
+                        shape = RoundedCornerShape(8.dp),
+                        color = Color.Transparent,
+                        modifier = Modifier.padding(end = 4.dp)
                     ) {
                         Icon(
-                            imageVector = Icons.Outlined.Settings,
-                            contentDescription = "Settings",
+                            imageVector = Icons.Outlined.Palette,
+                            contentDescription = "Themes",
                             tint = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.7f),
-                            modifier = Modifier.size(20.dp)
-                        )
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Text(
-                            text = "Settings",
-                            fontSize = 14.sp,
-                            fontWeight = FontWeight.Medium,
-                            color = MaterialTheme.colorScheme.onSurface
+                            modifier = Modifier.padding(8.dp).size(20.dp)
                         )
                     }
                 }
+
+                // Mini Apps: the grid of on-device apps in ~/mini-apps
+                val miniAppsContext = androidx.compose.ui.platform.LocalContext.current
+                Surface(
+                    onClick = { miniAppsContext.startActivity(android.content.Intent(miniAppsContext, com.example.gemini.ui.miniapps.MiniAppsActivity::class.java)) },
+                    shape = RoundedCornerShape(8.dp),
+                    color = Color.Transparent,
+                    modifier = Modifier.padding(end = 4.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Outlined.Apps,
+                        contentDescription = "Mini Apps",
+                        tint = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.7f),
+                        modifier = Modifier.padding(8.dp).size(20.dp)
+                    )
+                }
+
+                // Connect to PC: which PC is in use, switch, add one
+                pcButton?.invoke()
+
+                // keeps the profile / login button on the right
+                Spacer(modifier = Modifier.weight(1f))
 
                 // Profile / Login on right
                 if (accountsButton != null) {
@@ -1411,6 +1522,8 @@ private fun buildVisibleChatTree(
 private fun ChatHistoryItemRow(
     conv: Conversation,
     isSelected: Boolean,
+    /** A Jarvis chat: marked with Jarvis' robot face instead of the chat bubble. */
+    isJarvis: Boolean = false,
     activeInst: com.example.gemini.data.remote.AgyActiveInstance?,
     isActivelyRunning: Boolean,
     isScheduledOrBackground: Boolean,
@@ -1428,8 +1541,8 @@ private fun ChatHistoryItemRow(
     val isSubagent = depth > 0
     val startPadding = if (isSubagent) (12 + (depth * 14)).dp else 0.dp
     val statusDotColor = when {
-        isActivelyRunning -> Color(0xFF4CAF50)
-        isScheduledOrBackground -> Color(0xFFFFB300)
+        isActivelyRunning -> com.example.gemini.theme.AppColors.success
+        isScheduledOrBackground -> com.example.gemini.theme.AppColors.warning
         else -> null
     }
     Row(
@@ -1477,10 +1590,24 @@ private fun ChatHistoryItemRow(
             Spacer(modifier = Modifier.width(8.dp))
         } else {
             Box(contentAlignment = Alignment.Center) {
-                Icon(
-                    imageVector = Icons.Outlined.ChatBubbleOutline,
-                    contentDescription = null,
-                    tint = if (isSelected) ClaudeTerracotta else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f),
+                // Claude chats are marked by an orange chat icon (instead of a "Claude" text badge)
+                val isClaudeChat = conv.agent == com.example.gemini.domain.model.AgentKind.CLAUDE
+                val isOpenCodeChat = conv.agent == com.example.gemini.domain.model.AgentKind.OPENCODE
+                val isCodexChat = conv.agent == com.example.gemini.domain.model.AgentKind.CODEX
+                if (isJarvis) {
+                    com.example.gemini.ui.jarvis.JarvisBotIcon(19.dp, com.example.gemini.ui.jarvis.Cyan.copy(alpha = if (isSelected) 1f else 0.85f))
+                } else Icon(
+                    // an Antigravity cloud chat (Remote Agents) shows a cloud
+                    imageVector = if (conv.isCloud) Icons.Outlined.Cloud else Icons.Outlined.ChatBubbleOutline,
+                    contentDescription = if (conv.isCloud) "Cloud chat" else if (isClaudeChat) "Claude Code chat" else if (isOpenCodeChat) "OpenCode chat" else if (isCodexChat) "Codex chat" else null,
+                    tint = when {
+                        conv.isCloud -> com.example.gemini.theme.GeminiBlue.copy(alpha = if (isSelected) 1f else 0.85f)
+                        isClaudeChat -> com.example.gemini.ui.components.ClaudeAccent.copy(alpha = if (isSelected) 1f else 0.85f)
+                        isOpenCodeChat -> com.example.gemini.ui.components.OpenCodeAccent.copy(alpha = if (isSelected) 1f else 0.85f)
+                        isCodexChat -> com.example.gemini.ui.components.CodexAccent.copy(alpha = if (isSelected) 1f else 0.85f)
+                        isSelected -> ClaudeTerracotta
+                        else -> MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f)
+                    },
                     modifier = Modifier.size(17.dp)
                 )
                 if (statusDotColor != null) {
@@ -1515,9 +1642,6 @@ private fun ChatHistoryItemRow(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(6.dp)
             ) {
-                if (conv.agent == com.example.gemini.domain.model.AgentKind.CLAUDE) {
-                    com.example.gemini.ui.components.ClaudeBadge(modifier = Modifier.padding(start = 6.dp))
-                }
                 if (subagents.isNotEmpty()) {
                     Surface(
                         shape = RoundedCornerShape(12.dp),
@@ -1569,8 +1693,8 @@ private fun ChatHistoryItemRow(
         if (activeInst != null) {
             Surface(
                 shape = RoundedCornerShape(4.dp),
-                color = Color(0xFF4CAF50).copy(alpha = 0.15f),
-                border = BorderStroke(1.dp, Color(0xFF4CAF50).copy(alpha = 0.5f)),
+                color = com.example.gemini.theme.AppColors.success.copy(alpha = 0.15f),
+                border = BorderStroke(1.dp, com.example.gemini.theme.AppColors.success.copy(alpha = 0.5f)),
                 modifier = Modifier
                     .clip(RoundedCornerShape(4.dp))
                     .clickable {
@@ -1584,14 +1708,14 @@ private fun ChatHistoryItemRow(
                     Box(
                         modifier = Modifier
                             .size(6.dp)
-                            .background(Color(0xFF4CAF50), CircleShape)
+                            .background(com.example.gemini.theme.AppColors.success, CircleShape)
                     )
                     Spacer(modifier = Modifier.width(4.dp))
                     Text(
                         text = "RUNNING",
                         fontSize = 9.sp,
                         fontWeight = FontWeight.Bold,
-                        color = Color(0xFF2E7D32)
+                        color = com.example.gemini.theme.AppColors.success
                     )
                 }
             }
@@ -1609,6 +1733,8 @@ private fun ChatHistoryItemRow(
         var menuExpanded by remember { mutableStateOf(false) }
         var showRename by remember { mutableStateOf(false) }
         val isClaudeConv = conv.agent == com.example.gemini.domain.model.AgentKind.CLAUDE
+        // Claude Code and OpenCode chats: renamed, exported and shared through claudeActions (routed by agent)
+        val isAgentConv = conv.agent != com.example.gemini.domain.model.AgentKind.AGY
         val clipboardManager = LocalClipboardManager.current
         val context = LocalContext.current
 
@@ -1633,7 +1759,8 @@ private fun ChatHistoryItemRow(
             )
         }
 
-        Box {
+        // a read-only chat (a Claude Code subagent) has nothing to do but open it
+        if (!conv.readOnly) Box {
             IconButton(
                 onClick = { menuExpanded = true },
                 modifier = Modifier.size(26.dp)
@@ -1685,7 +1812,7 @@ private fun ChatHistoryItemRow(
                         onForkConversation(conv.id)
                     }
                 )
-                if (isClaudeConv && claudeActions != null) {
+                if (claudeActions != null) {  // every agent: AGY renames go to the daemon annotations
                     DropdownMenuItem(
                         text = { Text("Rename", fontSize = 13.5.sp) },
                         leadingIcon = {
@@ -1701,6 +1828,8 @@ private fun ChatHistoryItemRow(
                             showRename = true
                         }
                     )
+                }
+                if (isClaudeConv && claudeActions != null) {
                     DropdownMenuItem(
                         text = { Text("Restart chat", fontSize = 13.5.sp) },
                         leadingIcon = {
@@ -1741,7 +1870,7 @@ private fun ChatHistoryItemRow(
                                 context = context,
                                 conversationId = conv.id,
                                 title = conv.title,
-                                activeMessages = if (isClaudeConv) claudeActions?.loadMessages?.invoke(conv.id) else null,
+                                activeMessages = if (isAgentConv) claudeActions?.loadMessages?.invoke(conv.id) else null,
                                 format = ConversationExportHelper.ExportFormat.MARKDOWN,
                                 snackbarHostState = snackbarHostState
                             )
@@ -1754,7 +1883,7 @@ private fun ChatHistoryItemRow(
                         Icon(
                             imageVector = Icons.Outlined.Code,
                             contentDescription = null,
-                            tint = Color(0xFF34D399),
+                            tint = com.example.gemini.theme.AppColors.success,
                             modifier = Modifier.size(18.dp)
                         )
                     },
@@ -1766,7 +1895,7 @@ private fun ChatHistoryItemRow(
                                 context = context,
                                 conversationId = conv.id,
                                 title = conv.title,
-                                activeMessages = if (isClaudeConv) claudeActions?.loadMessages?.invoke(conv.id) else null,
+                                activeMessages = if (isAgentConv) claudeActions?.loadMessages?.invoke(conv.id) else null,
                                 format = ConversationExportHelper.ExportFormat.HTML,
                                 snackbarHostState = snackbarHostState
                             )
@@ -1791,7 +1920,7 @@ private fun ChatHistoryItemRow(
                                 context = context,
                                 conversationId = conv.id,
                                 title = conv.title,
-                                activeMessages = if (isClaudeConv) claudeActions?.loadMessages?.invoke(conv.id) else null,
+                                activeMessages = if (isAgentConv) claudeActions?.loadMessages?.invoke(conv.id) else null,
                                 snackbarHostState = snackbarHostState
                             )
                         }
@@ -1801,6 +1930,24 @@ private fun ChatHistoryItemRow(
                     color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.25f),
                     modifier = Modifier.padding(vertical = 4.dp)
                 )
+                if (claudeActions != null) {
+                    DropdownMenuItem(
+                        text = { Text(if (conv.archived) "Unarchive" else "Archive", fontSize = 13.5.sp) },
+                        leadingIcon = {
+                            Icon(
+                                imageVector = if (conv.archived) Icons.Outlined.Unarchive else Icons.Outlined.Archive,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        },
+                        onClick = {
+                            menuExpanded = false
+                            claudeActions.archive(conv.id, !conv.archived)
+                            AppToastHelper.showToast(if (conv.archived) "Chat unarchived" else "Chat archived", ChatToastType.SUCCESS)
+                        }
+                    )
+                }
                 DropdownMenuItem(
                     text = {
                         Text(
@@ -2295,5 +2442,42 @@ class ClaudeDrawerActions(
     val loadMessages: suspend (String) -> List<com.example.gemini.domain.model.ChatMessage>,
     val rename: (String, String) -> Unit,
     /** Stops the chat's process (when idle) so its next message starts one with the current provider settings; the callback gets a message. */
-    val restart: (String, (String) -> Unit) -> Unit
+    val restart: (String, (String) -> Unit) -> Unit,
+    /** Archives (true) or unarchives (false) a chat of any agent. */
+    val archive: (String, Boolean) -> Unit = { _, _ -> }
 )
+
+
+/**
+ * The Jarvis tab's "New Jarvis chat" button. The chat opens like any new chat (pick the agent above the empty chat, the
+ * model in the input bar); it only adds Jarvis' tools, guide and command strip.
+ */
+@Composable
+private fun JarvisNewChatRow(
+    @Suppress("UNUSED_PARAMETER") agents: List<com.example.gemini.domain.model.AgentKind>,
+    onNew: (com.example.gemini.domain.model.AgentKind?) -> Unit
+) {
+    val accent = com.example.gemini.ui.jarvis.Cyan
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 12.dp, vertical = 6.dp)
+            .clip(RoundedCornerShape(14.dp))
+            .background(accent.copy(alpha = 0.09f))
+            .border(1.dp, accent.copy(alpha = 0.35f), RoundedCornerShape(14.dp))
+            .clickable { onNew(null) }
+            .padding(horizontal = 12.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        com.example.gemini.ui.jarvis.JarvisBotIcon(26.dp, accent, animated = true)
+        Spacer(modifier = Modifier.width(10.dp))
+        Column(modifier = Modifier.weight(1f)) {
+            Text("New Jarvis chat", fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold, color = MaterialTheme.colorScheme.onSurface)
+            Text(
+                "Any agent and model. Give it a big job: it plans, runs teams of agents and keeps going",
+                fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f), maxLines = 2
+            )
+        }
+        Icon(Icons.Filled.Add, contentDescription = "New Jarvis chat", tint = accent)
+    }
+}

@@ -10,9 +10,6 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.gemini.data.preferences.AuthPreferences
 import com.example.gemini.data.remote.AgyHubClient
-import com.example.gemini.data.remote.AntigravityApiService
-import com.example.gemini.data.remote.GoogleOAuthManager
-import com.example.gemini.data.remote.StreamEvent
 import com.example.gemini.domain.model.AiModel
 import com.example.gemini.domain.model.ChatMessage
 import com.example.gemini.domain.model.ChatAttachment
@@ -176,6 +173,8 @@ class AgyPluginsManager(
                     loadAllInstalledPlugins()
                     loadAllSkills()
                     loadMcpServers()
+                    // the plugin's skills join (or leave) the "/" menu
+                    com.example.gemini.data.remote.SlashCommandsCache.refresh()
                 } else {
                     _pluginActionErrorMessage.value = res.exceptionOrNull()?.message ?: "Failed to install $pluginName"
                 }
@@ -200,6 +199,8 @@ class AgyPluginsManager(
                     loadAllInstalledPlugins()
                     loadAllSkills()
                     loadMcpServers()
+                    // the plugin's skills join (or leave) the "/" menu
+                    com.example.gemini.data.remote.SlashCommandsCache.refresh()
                 } else {
                     _pluginActionErrorMessage.value = res.exceptionOrNull()?.message ?: "Failed to delete $pluginName"
                 }

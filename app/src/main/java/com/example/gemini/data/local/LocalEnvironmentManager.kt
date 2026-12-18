@@ -662,6 +662,9 @@ object LocalEnvironmentManager {
         }
     }
 
+    /** A 32-bit-only phone (no 64-bit ABI): the local Linux environment cannot run on it. */
+    fun isUnsupported32BitDevice(): Boolean = Build.SUPPORTED_64_BIT_ABIS.isNullOrEmpty()
+
     fun getBootstrapArch(): String {
         val abis = Build.SUPPORTED_ABIS ?: emptyArray()
         for (abi in abis) {
@@ -1822,7 +1825,8 @@ object LocalEnvironmentManager {
 
     private fun extractGlibcMinAsset(context: Context, prefixDir: File): Boolean {
         log("Checking for bundled minimal Glibc runtime...")
-        val assetName = "glibc-min-arm64.tar"
+        // shipped xz-compressed: 4.3 MB -> 1.2 MB in the APK
+        val assetName = "glibc-min-arm64.tar.xz"
         val inStream = try {
             context.assets.open(assetName)
         } catch (e: Exception) {
@@ -1837,7 +1841,7 @@ object LocalEnvironmentManager {
             File(glibcDir, "etc").mkdirs()
 
             var extractedFiles = 0
-            BufferedInputStream(inStream).use { rawStream ->
+            org.tukaani.xz.XZInputStream(BufferedInputStream(inStream, 64 * 1024)).use { rawStream ->
                 TarArchiveInputStream(rawStream).use { tarIn ->
                     var entry: TarArchiveEntry? = tarIn.nextEntry
                     while (entry != null) {

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -19,11 +20,16 @@ import (
 
 	// DNS for Android (no /etc/resolv.conf there); a package so `go build main.go` includes it too
 	_ "gemini-server/pkg/androiddns"
+	"gemini-server/pkg/checkpoint"
 	"gemini-server/pkg/claude"
+	"gemini-server/pkg/codex"
 	"gemini-server/pkg/config"
 	"gemini-server/pkg/handlers"
 	"gemini-server/pkg/hub"
+	"gemini-server/pkg/memory"
+	"gemini-server/pkg/opencode"
 	"gemini-server/pkg/plugins"
+	"gemini-server/pkg/runlog"
 	"gemini-server/pkg/security"
 	"gemini-server/pkg/ws"
 )
@@ -38,14 +44,19 @@ Flags:
   -u, --unpatch             Unpatch AGY binary back to standard header and exit (do not start server)
   --bin <path>              Custom path to AGY binary (for --unpatch or custom setups)
   --claude-bin <path>       Custom path to the Claude Code CLI (default: claude on PATH)
+  --opencode-bin <path>     Custom path to the OpenCode CLI (default: opencode on PATH or ~/.opencode/bin)
+  --codex-bin <path>        Custom path to the Codex CLI (default: codex on PATH or ~/.local/bin)
   -t, --token <token>       12-character security token for API & AGY CSRF obfuscation
   -f, --force, --f          Force start AGY Hub automatically without prompting
   -p, --port <port>         Port for the Go IDE Server (default: 1234)
+  --bind <address>          Address the IDE Server listens on (default: 127.0.0.1; use 0.0.0.0 only to reach it directly from other machines)
   --hub-port <port>         Port for the AGY Hub RPC server (default: 1235)
   --tz-offset <seconds>     Timezone offset in seconds (e.g. 20700 for UTC+05:45)
   --tz <location>           Timezone location name (e.g. Asia/Kathmandu)
   --no-hub                  Skip launching AGY Hub (run IDE server only)
   --no-claude               Disable Claude Code (no /api/claude endpoints, never runs the claude CLI)
+  --no-opencode             Disable OpenCode (no /api/opencode endpoints, never runs the opencode CLI)
+  --no-codex                Disable Codex (no /api/codex endpoints, never runs the codex CLI)
   -d, --dir <path>          Custom workspace directory
   -h, --help                Show help documentation`)
 }
@@ -65,6 +76,16 @@ func (r *statusRecorder) WriteHeader(code int) {
 		r.ResponseWriter.WriteHeader(code)
 	}
 }
+
+// Flush lets streaming handlers (git clone progress) push each line to the client right away.
+func (r *statusRecorder) Flush() {
+	if f, ok := r.ResponseWriter.(http.Flusher); ok {
+		f.Flush()
+	}
+}
+
+// Unwrap exposes the real writer to http.ResponseController.
+func (r *statusRecorder) Unwrap() http.ResponseWriter { return r.ResponseWriter }
 
 func (r *statusRecorder) Write(b []byte) (int, error) {
 	if !r.wroteHeader {
@@ -118,6 +139,10 @@ func main() {
 	var customAgyBin string
 	var customClaudeBin string
 	var noClaude bool
+	var customOpenCodeBin string
+	var noOpenCode bool
+	var customCodexBin string
+	var noCodex bool
 	var forceStart bool
 	var skipHub bool
 	var cliToken string
@@ -158,11 +183,36 @@ func main() {
 			skipHub = true
 		case arg == "--no-claude":
 			noClaude = true
+		case strings.HasPrefix(arg, "--opencode-bin="):
+			customOpenCodeBin = strings.TrimPrefix(arg, "--opencode-bin=")
+		case arg == "--opencode-bin":
+			if i+1 < len(os.Args) {
+				customOpenCodeBin = os.Args[i+1]
+				i++
+			}
+		case arg == "--no-opencode":
+			noOpenCode = true
+		case strings.HasPrefix(arg, "--codex-bin="):
+			customCodexBin = strings.TrimPrefix(arg, "--codex-bin=")
+		case arg == "--codex-bin":
+			if i+1 < len(os.Args) {
+				customCodexBin = os.Args[i+1]
+				i++
+			}
+		case arg == "--no-codex":
+			noCodex = true
 		case strings.HasPrefix(arg, "--port="):
 			cfg.Port = strings.TrimPrefix(arg, "--port=")
 		case arg == "-p" || arg == "--port":
 			if i+1 < len(os.Args) {
 				cfg.Port = os.Args[i+1]
+				i++
+			}
+		case strings.HasPrefix(arg, "--bind="):
+			cfg.Bind = strings.TrimPrefix(arg, "--bind=")
+		case arg == "--bind":
+			if i+1 < len(os.Args) {
+				cfg.Bind = os.Args[i+1]
 				i++
 			}
 		case strings.HasPrefix(arg, "--hub-port="):
@@ -246,18 +296,24 @@ func main() {
 
 	resolvedAgyBin, err := hub.ResolveAgyBinaryInteractive(customAgyBin, forceStart || skipHub)
 	if customAgyBin != "" && err != nil {
-		fmt.Printf(" \033[1;31m✗ Fatal Error:\033[0m %v\n", err)
-		os.Exit(1)
-	}
-	if err != nil && !skipHub {
+		// the app always names the agy to use, also before it is installed (Settings → Antigravity CLI → Install):
+		// keep that path and run without the hub until agy is there
+		resolvedAgyBin = hub.ExpandAgyPath(customAgyBin)
+		if !skipHub {
+			fmt.Printf(" \033[33m[!] agy is not installed at %s yet: the AGY Hub starts once it is installed.\033[0m\n", resolvedAgyBin)
+		}
+	} else if err != nil && !skipHub {
 		fmt.Printf(" \033[31m[!] AGY Discovery Warning:\033[0m %v\n", err)
 	}
+
+	// everything printed from here on also goes to ~/logs/agy-ide-bridge_<date>_<time>.log (one file per start)
+	runLogFile := runlog.Start(cfg.HomeDir)
 
 	// Stylized Banner
 	fmt.Println("\033[1;36m============================================================\033[0m")
 	fmt.Println("\033[1;32m  ⚡ antiGem Go IDE Server & AGY Hub Supervisor\033[0m")
 	fmt.Println("\033[1;36m============================================================\033[0m")
-	fmt.Printf("  \033[1m• IDE Server Port:\033[0m  http://0.0.0.0:%s\n", cfg.Port)
+	fmt.Printf("  \033[1m• IDE Server Port:\033[0m  http://%s:%s\n", cfg.Bind, cfg.Port)
 	fmt.Printf("  \033[1m• Projects Dir:\033[0m     %s\n", cfg.ProjectsBaseDir)
 	fmt.Printf("  \033[1m• Target Hub Port:\033[0m  %s\n", hubPort)
 	if resolvedAgyBin != "" {
@@ -266,6 +322,9 @@ func main() {
 	fmt.Printf("  \033[1;33m• Security Token:\033[0m   %s\n", secToken)
 	fmt.Printf("  \033[1;36m• Framed Header:\033[0m    %s\n", framedHeader)
 	fmt.Printf("  \033[1m• Local Time:\033[0m       %s\n", time.Now().Format("2006-01-02 15:04:05 MST"))
+	if runLogFile != nil {
+		fmt.Printf("  \033[1m• Log File:\033[0m         %s\n", runLogFile.Path)
+	}
 	fmt.Println("\033[1;36m============================================================\033[0m")
 
 	var hubMgr *hub.HubManager
@@ -289,8 +348,51 @@ func main() {
 		mux.Handle("/api/claude/", claudeMgr)
 	}
 
+	// OpenCode: one `opencode serve` for all its chats, relayed under /api/opencode/x/; off with --no-opencode
+	var openCodeMgr *opencode.Manager
+	if noOpenCode {
+		mux.HandleFunc("/api/opencode/", func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte(`{"success":false,"disabled":true,"error":"OpenCode is turned off in the app"}`))
+		})
+	} else {
+		openCodeMgr = opencode.NewManager(cfg.HomeDir, cfg.WorkspaceDir, customOpenCodeBin)
+		mux.Handle("/api/opencode/", openCodeMgr)
+	}
+
+	// Codex: one `codex app-server` (JSON-RPC over stdio, no port) for all its chats; off with --no-codex
+	var codexMgr *codex.Manager
+	if noCodex {
+		mux.HandleFunc("/api/codex/", func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte(`{"success":false,"disabled":true,"error":"Codex is turned off in the app"}`))
+		})
+	} else {
+		codexMgr = codex.NewManager(cfg.HomeDir, cfg.WorkspaceDir, customCodexBin)
+		mux.Handle("/api/codex/", codexMgr)
+	}
+
+	// Project checkpoints: a hidden copy of the project before each chat message (any agent), restore with preview
+	mux.Handle("/api/checkpoints/", checkpoint.NewManager(cfg.HomeDir))
+
+	// Agent memory: memory files and chat history the agents read (~/.antigem/memory), shared by every agent
+	mux.Handle("/api/memory/", memory.NewManager(cfg.HomeDir))
+
 	// Custom AntiGem plugins on disk: list, install (ZIP or GitHub repository), update, remove, export
-	mux.Handle("/api/custom-plugins/", plugins.NewManager(cfg.HomeDir))
+	pluginMgr := plugins.NewManager(cfg.HomeDir)
+	mux.Handle("/api/custom-plugins/", pluginMgr)
+
+	// Each agent's own skills folder (add from GitHub, update, remove) and Antigravity plugins from GitHub
+	mux.Handle("/api/agent-skills/", plugins.NewAgentSkills(pluginMgr, cfg.HomeDir, func() string {
+		if hubMgr != nil {
+			if p := hubMgr.GetAgyBin(); p != "" {
+				return p
+			}
+		}
+		return hub.InstallerAgyPath()
+	}))
 
 	// REST Endpoints
 	mux.HandleFunc("/api/health", h.HealthHandler)
@@ -298,6 +400,12 @@ func main() {
 	mux.HandleFunc("/api/shutdown", h.ShutdownHandler)
 	mux.HandleFunc("/api/auth/login-url", h.GetLoginURLHandler)
 	mux.HandleFunc("/api/auth/start-login", h.StartLoginHandler)
+	mux.HandleFunc("/api/auth/forward-callback", h.ForwardLoginCallbackHandler)
+	mux.HandleFunc("/api/server/info", h.ServerInfoHandler)
+	mux.HandleFunc("/api/agy/cli", h.AgyCliHandler)
+	mux.HandleFunc("/api/agy/cli/install", h.AgyCliInstallHandler)
+	mux.HandleFunc("/api/agy/cli/update", h.AgyCliUpdateHandler)
+	mux.HandleFunc("/api/agy/hub/diag", h.AgyHubDiagHandler)
 	mux.HandleFunc("/api/models", h.ModelsHandler)
 	mux.HandleFunc("/api/models/refresh", h.ModelsHandler)
 	mux.HandleFunc("/api/quotas", h.QuotasHandler)
@@ -312,6 +420,20 @@ func main() {
 	mux.HandleFunc("/api/projects/create", h.CreateProjectHandler)
 	mux.HandleFunc("/api/fs/browse", h.FsBrowseHandler)
 	mux.HandleFunc("/api/fs/mkdir", h.FsMkdirHandler)
+	// Files screen (explorer): places, details, safe create / rename, batch copy / move / delete, zip, unzip, search, streaming
+	mux.HandleFunc("/api/fs/roots", h.FsRootsHandler)
+	mux.HandleFunc("/api/fs/stat", h.FsStatHandler)
+	mux.HandleFunc("/api/fs/new", h.FsNewHandler)
+	mux.HandleFunc("/api/fs/rename", h.FsRenameHandler)
+	mux.HandleFunc("/api/fs/chmod", h.FsChmodHandler)
+	mux.HandleFunc("/api/fs/transfer", h.FsTransferHandler)
+	mux.HandleFunc("/api/fs/delete", h.FsDeleteHandler)
+	mux.HandleFunc("/api/fs/compress", h.FsCompressHandler)
+	mux.HandleFunc("/api/fs/extract", h.FsExtractHandler)
+	mux.HandleFunc("/api/fs/archive/list", h.FsArchiveListHandler)
+	mux.HandleFunc("/api/fs/search", h.FsSearchHandler)
+	mux.HandleFunc("/api/fs/raw", h.FsRawHandler)
+	mux.HandleFunc("/api/fs/upload", h.FsUploadHandler)
 	mux.HandleFunc("/api/tree", h.FileTreeHandler)
 	mux.HandleFunc("/api/file/read", h.FileReadHandler)
 	mux.HandleFunc("/api/file/save", h.FileSaveHandler)
@@ -327,6 +449,7 @@ func main() {
 	// Git Source Control Endpoints
 	mux.HandleFunc("/api/git/status", h.GitStatusHandler)
 	mux.HandleFunc("/api/git/init", h.GitInitHandler)
+	mux.HandleFunc("/api/git/clone", h.GitCloneHandler)
 	mux.HandleFunc("/api/git/config", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodPost {
 			h.GitSetConfigHandler(w, r)
@@ -410,7 +533,8 @@ func main() {
 	corsHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Access-Control-Allow-Origin", "*")
 		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PATCH, DELETE, OPTIONS")
-		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, "+framedHeader)
+		// "*" lets any request header through without ever naming the secret one
+		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, *")
 		if r.Method == http.MethodOptions {
 			w.WriteHeader(http.StatusOK)
 			return
@@ -435,7 +559,9 @@ func main() {
 		}
 
 		var reqPayload string
-		if r.Body != nil && !strings.HasPrefix(r.Header.Get("Content-Type"), "multipart/form-data") {
+		// raw uploads (Files screen) can be gigabytes: never read them into memory for logging
+		if r.Body != nil && !strings.HasPrefix(r.Header.Get("Content-Type"), "multipart/form-data") &&
+			!strings.HasPrefix(r.Header.Get("Content-Type"), "application/octet-stream") {
 			bodyBytes, err := io.ReadAll(r.Body)
 			if err == nil && len(bodyBytes) > 0 {
 				r.Body = io.NopCloser(bytes.NewReader(bodyBytes))
@@ -504,10 +630,12 @@ func main() {
 	})
 
 	server := &http.Server{
-		Addr:         "0.0.0.0:" + cfg.Port,
-		Handler:      recoveryHandler,
-		ReadTimeout:  60 * time.Second,
-		WriteTimeout: 60 * time.Second,
+		Addr:    net.JoinHostPort(cfg.Bind, cfg.Port),
+		Handler: security.GuardResponse(secToken, recoveryHandler),
+		// No whole-request Read/Write timeouts: over a real network (phone -> VPS) large uploads,
+		// exports and streamed downloads legitimately take longer than a minute.
+		ReadHeaderTimeout: 20 * time.Second,
+		IdleTimeout:       180 * time.Second,
 	}
 
 	stopChan := make(chan os.Signal, 1)
@@ -527,7 +655,7 @@ func main() {
 		}
 	}()
 
-	fmt.Printf(" \033[32m🚀 antiGem IDE Server running at http://0.0.0.0:%s\033[0m\n\n", cfg.Port)
+	fmt.Printf(" \033[32m🚀 antiGem IDE Server running at http://%s:%s\033[0m\n\n", cfg.Bind, cfg.Port)
 
 	// Determine if AGY Hub should be started
 	shouldStartHub := false
@@ -587,6 +715,12 @@ func main() {
 	if claudeMgr != nil {
 		claudeMgr.StopAll()
 	}
+	if openCodeMgr != nil {
+		openCodeMgr.StopAll()
+	}
+	if codexMgr != nil {
+		codexMgr.StopAll()
+	}
 	if hubMgr != nil {
 		hubMgr.Stop()
 	}
@@ -598,5 +732,6 @@ func main() {
 	_ = server.Close()
 
 	fmt.Println("✅ antiGem Go server stopped.")
+	runLogFile.Close()
 	os.Exit(0)
 }

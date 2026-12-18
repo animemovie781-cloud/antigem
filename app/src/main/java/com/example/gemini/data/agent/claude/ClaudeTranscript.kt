@@ -34,6 +34,9 @@ import kotlinx.serialization.json.put
  */
 class ClaudeTranscript {
 
+    /** Replaying a subagent's transcript, where every entry is a sidechain (they are skipped in a normal chat). */
+    private var acceptSidechain = false
+
     /** A permission prompt (`can_use_tool`) waiting for the user. */
     data class PendingPermission(
         val requestId: String,
@@ -139,6 +142,8 @@ class ClaudeTranscript {
 
     fun reset(convId: String) {
         conversationId = convId
+        // a subagent's own transcript: every entry is a sidechain
+        acceptSidechain = isSubagentId(convId)
         turns.clear()
         seenUuids.clear()
         tools.clear()
@@ -326,7 +331,7 @@ class ClaudeTranscript {
     }
 
     private fun onAssistant(e: ClaudeAssistantEvent) {
-        if (e.parent_tool_use_id != null || e.isSidechain) return
+        if (e.parent_tool_use_id != null || (e.isSidechain && !acceptSidechain)) return
         // events re-emitted after /compact carry the uuids we already showed
         if (e.uuid != null && !seenUuids.add(e.uuid)) return
         e.uuid?.let { lastEventUuid = it }
@@ -385,7 +390,7 @@ class ClaudeTranscript {
     }
 
     private fun onUser(e: ClaudeUserEvent, live: Boolean) {
-        if (e.parent_tool_use_id != null || e.isSidechain) return
+        if (e.parent_tool_use_id != null || (e.isSidechain && !acceptSidechain)) return
         if (e.uuid != null && e.uuid in seenUuids) return
         e.uuid?.let { seenUuids.add(it) }
         val content = e.message.content ?: return
@@ -428,13 +433,18 @@ class ClaudeTranscript {
         if (joined.startsWith("<local-command-caveat>")) return
 
         val uuid = e.uuid ?: "u_${turns.size}"
-        // files saved on the bridge are listed in an <attached-files> block: show them as attachments, not text
-        val (promptText, savedFiles) = ClaudeAttachments.extract(joined)
+        // files sent by path are listed in an <attached-files> block: show them as attachments, not text
+        val (promptText, savedFiles) = com.example.gemini.data.files.AttachedFiles.extract(joined, uuid)
         val displayText = commandDisplay(promptText) ?: stripContextTags(promptText)
-        val attachments = blocks.mapIndexedNotNull { i, b -> b.toAttachment(uuid, i) } +
-            savedFiles.mapIndexed { i, f -> ClaudeAttachments.toChatAttachment(f, "${uuid}_file_$i") }
+        val attachments = blocks.mapIndexedNotNull { i, b -> b.toAttachment(uuid, i) } + savedFiles
         if (displayText.isBlank() && attachments.isEmpty()) return
         val createdAt = parseTime(e.timestamp) ?: System.currentTimeMillis()
+        // a message sent while Claude was replying arrives inside that turn (at a tool boundary): the reply so far
+        // stops streaming and continues in a new turn below the message
+        if (live) activeTurn?.let {
+            it.isStreaming = false
+            touch(it)
+        }
         addUserTurn(uuid, displayText, attachments, createdAt, e.parentUuid ?: lastEventUuid)
         lastEventUuid = uuid
         if (live) beginAssistantTurn() else activeTurn = null
@@ -732,6 +742,9 @@ class ClaudeTranscript {
     }
 
     companion object {
+        /** A Claude Code subagent's transcript id ("agent-<agentId>", listed by the bridge): read-only. */
+        fun isSubagentId(id: String?): Boolean = id?.startsWith("agent-") == true
+
         /** Internal tools that are not interesting to show as cards. */
         private val HIDDEN_TOOLS = setOf("ToolSearch")
 

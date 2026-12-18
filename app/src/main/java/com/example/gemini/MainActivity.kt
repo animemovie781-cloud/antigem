@@ -31,7 +31,10 @@ enum class AppViewMode {
     IDE,
     TERMINAL,
     BROWSER,
-    NOTES
+    NOTES,
+    FILES,
+    /** The Run screen: a folder's commands and their live output (runs keep going on other screens) */
+    RUN
 }
 
 class MainActivity : ComponentActivity() {
@@ -53,6 +56,9 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         instanceRef = java.lang.ref.WeakReference(this)
+        com.example.gemini.data.jarvis.JarvisPreferences.init(this)
+        com.example.gemini.data.context.GlobalContext.init(this)
+        com.example.gemini.data.memory.AgentMemory.init(this)
         com.example.gemini.data.remote.inspector.NetworkInspectorManager.isEnabled =
             chatViewModel.authPreferences.getNetworkInspectorEnabledSync()
         com.example.gemini.data.remote.inspector.NetworkInspectorManager.isFloatingBubbleEnabled =
@@ -71,9 +77,16 @@ class MainActivity : ComponentActivity() {
         com.example.gemini.ui.browser.BrowserSessionManager.instance.init(this)
         com.example.gemini.data.local.LocalTerminalBridge.instance.init(this)
         com.example.gemini.data.notes.NotesRepository.init(this)
+        com.example.gemini.data.files.ExplorerPrefs.init(this)
+        // temporary video / attachment / share copies left from earlier runs
+        lifecycleScope.launch(kotlinx.coroutines.Dispatchers.IO) { com.example.gemini.data.files.CacheJanitor.trimAll(applicationContext, force = true) }
+        resetTerminalLauncherOnce()
         com.example.gemini.data.remote.AndroidLocalBridgeServer.instance.start(this)
-        handleOAuthIntent(intent)
+        com.example.gemini.data.jarvis.JarvisController.attach(application, chatViewModel)
+        com.example.gemini.data.agent.ChatCompletionMonitor.start(application, chatViewModel)
+        com.example.gemini.data.memory.MemorySync.start(chatViewModel)
         handleIncomingFileIntent(intent)
+        handleJarvisIntent(intent)
 
         setContent {
             val initialThemeMode = remember { chatViewModel.authPreferences.getThemeModeSync() }
@@ -84,6 +97,8 @@ class MainActivity : ComponentActivity() {
                 "LIGHT" -> false
                 else -> isSystemDark
             }
+            // the startup splash follows the app's own light / dark mode
+            LaunchedEffect(themeMode) { com.example.gemini.theme.ThemeManager.syncSystemNightMode(themeMode) }
 
             val requestedMode by chatViewModel.requestedViewMode.collectAsState()
             val initialViewMode = remember {
@@ -92,6 +107,8 @@ class MainActivity : ComponentActivity() {
                     "TERMINAL" -> AppViewMode.TERMINAL
                     "BROWSER" -> AppViewMode.BROWSER
                     "NOTES" -> AppViewMode.NOTES
+                    "FILES" -> AppViewMode.FILES
+                    "RUN" -> AppViewMode.RUN
                     else -> AppViewMode.CHAT
                 }
             }
@@ -125,12 +142,21 @@ class MainActivity : ComponentActivity() {
                             previousViewMode = currentViewMode
                             currentViewMode = AppViewMode.NOTES
                         }
+
+                        "FILES" -> {
+                            previousViewMode = currentViewMode
+                            currentViewMode = AppViewMode.FILES
+                        }
+
+                        "RUN" -> {
+                            previousViewMode = currentViewMode
+                            currentViewMode = AppViewMode.RUN
+                        }
                     }
                     chatViewModel.consumeRequestedViewMode()
                 }
             }
 
-            val isFloatingSwitcherEnabled by chatViewModel.isFloatingSwitcherEnabled.collectAsState()
             val floatingSwitcherOrientation by chatViewModel.floatingSwitcherOrientation.collectAsState()
             val floatingSwitcherItems by chatViewModel.floatingSwitcherItems.collectAsState()
             val floatingSwitcherAutoCollapseSec by chatViewModel.floatingSwitcherAutoCollapseSec.collectAsState()
@@ -144,18 +170,17 @@ class MainActivity : ComponentActivity() {
             var pendingUpdateInfo by remember { mutableStateOf<com.example.gemini.data.updater.AppUpdateInfo?>(null) }
             val updateManager = remember { com.example.gemini.data.updater.AppUpdateManager(this@MainActivity) }
 
-            LaunchedEffect(Unit) {
-                updateManager.checkForUpdates().onSuccess { info ->
-                    pendingUpdateInfo = info
-                }
-            }
-
             LaunchedEffect(isFloatingDiagnosticsEnabled) {
                 if (isFloatingDiagnosticsEnabled) {
                     com.example.gemini.data.remote.core.AntiGemLiveDiagnostics.start()
                 } else {
                     com.example.gemini.data.remote.core.AntiGemLiveDiagnostics.stop()
                 }
+            }
+
+            // Jarvis (voice mode) needs to know which screen the user is on
+            LaunchedEffect(currentViewMode) {
+                com.example.gemini.data.jarvis.JarvisController.screen.value = currentViewMode.name.lowercase()
             }
 
             val context = androidx.compose.ui.platform.LocalContext.current
@@ -172,7 +197,9 @@ class MainActivity : ComponentActivity() {
                     } else {
                         val bgArgb =
                             if (useDarkTheme) com.example.gemini.theme.ClaudeDarkBg.toArgb() else com.example.gemini.theme.ClaudeCream.toArgb()
-                        window.statusBarColor = bgArgb
+                        // Transparent like Theme.kt: screens draw their own background behind it, and the
+                        // sidebar + scrim can extend over it.
+                        window.statusBarColor = android.graphics.Color.TRANSPARENT
                         window.navigationBarColor = bgArgb
                         insetsController.isAppearanceLightStatusBars = !useDarkTheme
                         insetsController.isAppearanceLightNavigationBars = !useDarkTheme
@@ -196,7 +223,18 @@ class MainActivity : ComponentActivity() {
             }
             var hasSkippedInstaller by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf(false) }
 
-            val showFullScreenInstaller = !isInstalledState && !hasSkippedInstaller
+            // Remote mode runs everything on the server: nothing to install on the phone
+            val showFullScreenInstaller = !isInstalledState && !hasSkippedInstaller &&
+                !com.example.gemini.data.preferences.AuthPreferences.currentRemoteMode
+
+            // The last com.termux release: AntiGem moved to its own package, ai.antigem. The notice shows on every app
+            // launch; while the foreground service keeps running, reopening the app doesn't show it again.
+            var showMoveNotice by androidx.compose.runtime.saveable.rememberSaveable {
+                mutableStateOf(
+                    isTermuxPackage && !(com.example.gemini.data.service.TermuxService.isRunning &&
+                        com.example.gemini.data.service.TermuxService.moveNoticeShown)
+                )
+            }
 
             GeminiTheme(darkTheme = useDarkTheme) {
                 Surface(
@@ -286,6 +324,14 @@ class MainActivity : ComponentActivity() {
                                         onNavigateToBrowser = {
                                             previousViewMode = currentViewMode
                                             currentViewMode = AppViewMode.BROWSER
+                                        },
+                                        onNavigateToNotes = {
+                                            previousViewMode = currentViewMode
+                                            currentViewMode = AppViewMode.NOTES
+                                        },
+                                        onNavigateToFiles = {
+                                            previousViewMode = currentViewMode
+                                            currentViewMode = AppViewMode.FILES
                                         }
                                     )
                                 }
@@ -379,43 +425,227 @@ class MainActivity : ComponentActivity() {
                                     )
                                 }
 
-                                // Floating App Switcher Across Whole App (Renders on top of Chat, IDE, Terminal, Browser)
-                                if (isFloatingSwitcherEnabled) {
-                                    com.example.gemini.ui.components.FloatingSwitcherWidget(
-                                        currentViewMode = currentViewMode,
-                                        orientation = floatingSwitcherOrientation,
-                                        items = floatingSwitcherItems,
-                                        autoCollapseTimeoutSec = floatingSwitcherAutoCollapseSec,
-                                        savedPosXRatio = floatingSwitcherPosX,
-                                        savedPosYRatio = floatingSwitcherPosY,
-                                        onNavigateToChat = {
+                                // Persistent Files Screen (file explorer: folder, history and clipboard survive switching away)
+                                var hasEverOpenedFiles by remember { mutableStateOf(false) }
+                                if (currentViewMode == AppViewMode.FILES) hasEverOpenedFiles = true
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxSize()
+                                        .graphicsLayer {
+                                            val isVisible = currentViewMode == AppViewMode.FILES
+                                            alpha = if (isVisible) 1f else 0f
+                                            translationX = if (isVisible) 0f else 20000f
+                                        }
+                                ) {
+                                    if (hasEverOpenedFiles) {
+                                        com.example.gemini.ui.files.FileExplorer(
+                                            stateKey = "screen",
+                                            // server / PC: a "This phone" tab too, to copy and move files between them
+                                            allowPhoneTab = true,
+                                            isVisible = currentViewMode == AppViewMode.FILES,
+                                            onClose = {
+                                                currentViewMode =
+                                                    if (previousViewMode == AppViewMode.FILES) AppViewMode.CHAT else previousViewMode
+                                            },
+                                            onOpenedInIde = {
+                                                previousViewMode = currentViewMode
+                                                currentViewMode = AppViewMode.IDE
+                                            },
+                                            onOpenFolderInIde = { folder ->
+                                                com.example.gemini.data.files.IdeFileLauncher.openFolderAsProject(folder)
+                                                chatViewModel.onProjectChanged(folder)
+                                                previousViewMode = currentViewMode
+                                                currentViewMode = AppViewMode.IDE
+                                            },
+                                            onProjectCreated = { proj ->
+                                                com.example.gemini.data.daemon.TermuxDaemonManager.setActiveProject(proj)
+                                                chatViewModel.onProjectChanged(proj.path)
+                                                previousViewMode = currentViewMode
+                                                currentViewMode = AppViewMode.IDE
+                                            }
+                                        )
+                                    }
+                                }
+
+                                // Persistent Run Screen (a folder's commands and their live output; runs keep going on other screens)
+                                var hasEverOpenedRun by remember { mutableStateOf(false) }
+                                if (currentViewMode == AppViewMode.RUN) hasEverOpenedRun = true
+                                LaunchedEffect(currentViewMode) {
+                                    com.example.gemini.data.run.RunPanel.setVisible(currentViewMode == AppViewMode.RUN)
+                                }
+                                // the chat header's Run icon, the IDE's "Open Run panel" and the bubble ask for it
+                                LaunchedEffect(Unit) {
+                                    com.example.gemini.data.run.RunPanel.openRequests.collect {
+                                        if (currentViewMode != AppViewMode.RUN) {
                                             previousViewMode = currentViewMode
-                                            currentViewMode = AppViewMode.CHAT
-                                        },
-                                        onNavigateToIde = {
+                                            currentViewMode = AppViewMode.RUN
+                                        }
+                                    }
+                                }
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxSize()
+                                        .graphicsLayer {
+                                            val isVisible = currentViewMode == AppViewMode.RUN
+                                            alpha = if (isVisible) 1f else 0f
+                                            translationX = if (isVisible) 0f else 20000f
+                                        }
+                                ) {
+                                    if (hasEverOpenedRun) {
+                                        com.example.gemini.ui.run.RunScreen(
+                                            isVisible = currentViewMode == AppViewMode.RUN,
+                                            onClose = {
+                                                currentViewMode =
+                                                    if (previousViewMode == AppViewMode.RUN) AppViewMode.CHAT else previousViewMode
+                                            },
+                                            onSendToChat = {
+                                                previousViewMode = currentViewMode
+                                                currentViewMode = AppViewMode.CHAT
+                                            }
+                                        )
+                                    }
+                                }
+
+                                // Floating App Switcher Across Whole App (always on; renders on top of Chat, IDE, Terminal, Browser)
+                                // Its Terminal needs a shell: SSH, server mode, or the local Linux tools (turned on here when
+                                // installed but off); without any, it offers to install the Linux tools instead.
+                                val switcherUseSsh by chatViewModel.useSshTerminal.collectAsState(initial = false)
+                                val switcherToolsInstalled by chatViewModel.isLocalToolsInstalled.collectAsState(initial = false)
+                                val switcherToolsEnabled by chatViewModel.isLocalToolsEnabled.collectAsState(initial = false)
+                                var showSwitcherToolsInstall by remember { mutableStateOf(false) }
+                                val openTerminalFromSwitcher: () -> Unit = {
+                                    val ready = switcherUseSsh ||
+                                        com.example.gemini.data.preferences.AuthPreferences.currentRemoteMode ||
+                                        (switcherToolsInstalled && switcherToolsEnabled)
+                                    when {
+                                        ready -> {
                                             previousViewMode = currentViewMode
-                                            currentViewMode = AppViewMode.IDE
-                                        },
-                                        onNavigateToBrowser = {
+                                            currentViewMode = AppViewMode.TERMINAL
+                                        }
+                                        switcherToolsInstalled -> {
+                                            chatViewModel.setLocalToolsEnabled(true)
                                             previousViewMode = currentViewMode
-                                            currentViewMode = AppViewMode.BROWSER
-                                        },
-                                        onNavigateToTerminal = {
+                                            currentViewMode = AppViewMode.TERMINAL
+                                        }
+                                        else -> showSwitcherToolsInstall = true
+                                    }
+                                }
+                                // Double-tap "back" target: the screen shown just before the current one, however we
+                                // got here (switcher, close buttons, other in-app navigation). Tracked separately from
+                                // previousViewMode because the close handlers don't update that.
+                                var switcherBackTarget by remember { mutableStateOf<AppViewMode?>(null) }
+                                var switcherLastSeenMode by remember { mutableStateOf(currentViewMode) }
+                                LaunchedEffect(currentViewMode) {
+                                    if (currentViewMode != switcherLastSeenMode) {
+                                        switcherBackTarget = switcherLastSeenMode
+                                        switcherLastSeenMode = currentViewMode
+                                    }
+                                }
+                                com.example.gemini.ui.components.FloatingSwitcherWidget(
+                                    currentViewMode = currentViewMode,
+                                    orientation = floatingSwitcherOrientation,
+                                    items = floatingSwitcherItems,
+                                    autoCollapseTimeoutSec = floatingSwitcherAutoCollapseSec,
+                                    savedPosXRatio = floatingSwitcherPosX,
+                                    savedPosYRatio = floatingSwitcherPosY,
+                                    onNavigateToChat = {
+                                        previousViewMode = currentViewMode
+                                        currentViewMode = AppViewMode.CHAT
+                                    },
+                                    onNavigateToIde = {
+                                        previousViewMode = currentViewMode
+                                        currentViewMode = AppViewMode.IDE
+                                    },
+                                    onNavigateToBrowser = {
+                                        previousViewMode = currentViewMode
+                                        currentViewMode = AppViewMode.BROWSER
+                                    },
+                                    onNavigateToTerminal = openTerminalFromSwitcher,
+                                    onNavigateToNotes = {
+                                        previousViewMode = currentViewMode
+                                        currentViewMode = AppViewMode.NOTES
+                                    },
+                                    onNavigateToFiles = {
+                                        previousViewMode = currentViewMode
+                                        currentViewMode = AppViewMode.FILES
+                                    },
+                                    onNavigateToRun = {
+                                        previousViewMode = currentViewMode
+                                        currentViewMode = AppViewMode.RUN
+                                    },
+                                    onNavigateBack = {
+                                        val target = switcherBackTarget
+                                        when {
+                                            target == null || target == currentViewMode -> Unit
+                                            target == AppViewMode.TERMINAL -> openTerminalFromSwitcher()
+                                            else -> {
+                                                previousViewMode = currentViewMode
+                                                currentViewMode = target
+                                            }
+                                        }
+                                    },
+                                    onPositionSaved = { x, y ->
+                                        chatViewModel.saveFloatingSwitcherPosition(x, y)
+                                    },
+                                    onOrientationChange = { chatViewModel.setFloatingSwitcherOrientation(it) }
+                                )
+                                if (showSwitcherToolsInstall) {
+                                    com.example.gemini.ui.settings.LocalToolsInstallDialog(
+                                        authPreferences = chatViewModel.authPreferences,
+                                        onOpenTerminal = {
+                                            showSwitcherToolsInstall = false
                                             previousViewMode = currentViewMode
                                             currentViewMode = AppViewMode.TERMINAL
                                         },
-                                        onNavigateToNotes = {
-                                            previousViewMode = currentViewMode
-                                            currentViewMode = AppViewMode.NOTES
+                                        onDismiss = { showSwitcherToolsInstall = false }
+                                    )
+                                }
+
+                                // Commands running: the screen stays on, and on other screens a bubble shows them (tap → Run)
+                                com.example.gemini.ui.run.RunBubbleHost(isRunScreen = currentViewMode == AppViewMode.RUN)
+
+                                // the built-in video player, full screen (from chat videos, tapped paths and Files)
+                                com.example.gemini.ui.components.FullscreenVideoHost()
+
+                                // Files shared or opened from other apps: ask what to do (open in the editor, save to a folder)
+                                val incomingFiles by com.example.gemini.data.files.IncomingShare.pending.collectAsState()
+                                val shareScope = rememberCoroutineScope()
+                                incomingFiles?.let { items ->
+                                    com.example.gemini.ui.files.IncomingShareDialog(
+                                        items = items,
+                                        onOpenInEditor = { item -> openIncomingInEditor(item) },
+                                        onPreviewMarkdown = { item -> item.uri?.let { chatViewModel.loadMarkdownFromUri(context, it) } },
+                                        onOpenSavedInIde = { path, name, size ->
+                                            shareScope.launch {
+                                                when (val r = com.example.gemini.data.files.IdeFileLauncher.open(path, name, size)) {
+                                                    is com.example.gemini.data.files.IdeFileLauncher.Outcome.Opened -> {
+                                                        previousViewMode = currentViewMode
+                                                        currentViewMode = AppViewMode.IDE
+                                                    }
+                                                    is com.example.gemini.data.files.IdeFileLauncher.Outcome.Failed ->
+                                                        com.example.gemini.ui.components.AppToastHelper.showToast(r.message, com.example.gemini.ui.components.ChatToastType.ERROR)
+                                                    is com.example.gemini.data.files.IdeFileLauncher.Outcome.NeedsConfirm -> {
+                                                        com.example.gemini.data.files.ExplorerNav.open("screen", path.substringBeforeLast('/'))
+                                                        previousViewMode = currentViewMode
+                                                        currentViewMode = AppViewMode.FILES
+                                                    }
+                                                }
+                                            }
                                         },
-                                        onPositionSaved = { x, y ->
-                                            chatViewModel.saveFloatingSwitcherPosition(x, y)
-                                        }
+                                        onShowInFiles = { folder ->
+                                            com.example.gemini.data.files.ExplorerNav.open("screen", folder)
+                                            previousViewMode = currentViewMode
+                                            currentViewMode = AppViewMode.FILES
+                                        },
+                                        onDismiss = { com.example.gemini.data.files.IncomingShare.clear() }
                                     )
                                 }
 
                                 // Floating Video Player Overlay for active background/in-app playback controls
                                 com.example.gemini.ui.components.FloatingVideoPlayerOverlay()
+
+                                // Jarvis: voice orb (only when Jarvis is turned on in Settings)
+                                com.example.gemini.ui.jarvis.JarvisOverlay()
 
                                 // Real-time floating live diagnostics overlay (JVM Threads, OkHttp queues, connections, lag)
                                 if (isFloatingDiagnosticsEnabled) {
@@ -450,6 +680,15 @@ class MainActivity : ComponentActivity() {
                             }
                         }
                     }
+
+                    if (showMoveNotice && !showPermissionsDialog) {
+                        com.example.gemini.ui.notice.MovedToAntigemNotice(
+                            onClose = {
+                                com.example.gemini.data.service.TermuxService.moveNoticeShown = true
+                                showMoveNotice = false
+                            }
+                        )
+                    }
                 }
             }
         }
@@ -467,110 +706,121 @@ class MainActivity : ComponentActivity() {
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
-        handleOAuthIntent(intent)
         handleIncomingFileIntent(intent)
+        handleJarvisIntent(intent)
     }
 
-    private fun handleOAuthIntent(intent: Intent?) {
-        val uri = intent?.data ?: return
-        if (uri.scheme == "http" || uri.scheme == "https" || uri.scheme == "gemini") {
-            val code = uri.getQueryParameter("code")
-            if (code != null) {
-                chatViewModel.handleOAuthCode(code)
-            }
+    /**
+     * One time after the update that made the separate terminal icon opt-in: if the icon is on (most users only got it by
+     * confirming the old first-launch dialog, which had it preselected), switch it off and show that dialog again with
+     * "hidden" preselected, so people who really use it can turn it back on with one tap.
+     */
+    private fun resetTerminalLauncherOnce() {
+        val prefs = chatViewModel.authPreferences
+        if (!prefs.takeTerminalLauncherResetSync()) return
+        val launcher = com.example.gemini.data.preferences.TerminalLauncherManager
+        if (!launcher.isLauncherEnabled(this)) return
+        launcher.applyLauncherSetting(this, enabled = false, style = launcher.getLauncherStyle(this))
+        lifecycleScope.launch {
+            prefs.setTerminalLauncherEnabled(false)
+            prefs.setHasSeenTerminalLauncherOnboarding(false)
         }
     }
 
+    /** The Jarvis Quick Settings tile opened the app: start listening once the window is in front. */
+    private fun handleJarvisIntent(intent: Intent?) {
+        if (intent?.getBooleanExtra(com.example.gemini.data.jarvis.JarvisTileService.EXTRA_TALK, false) != true) return
+        intent.removeExtra(com.example.gemini.data.jarvis.JarvisTileService.EXTRA_TALK)
+        window.decorView.postDelayed({
+            if (com.example.gemini.data.jarvis.JarvisController.isAttached) com.example.gemini.data.jarvis.JarvisController.startListening()
+        }, 700)
+    }
+
+    /**
+     * Files opened with or shared to AntiGem. Shared conversations (.antigem) import directly; everything else (one file,
+     * many files, or plain text / code) asks first: open in the code editor, preview, or save to a folder.
+     */
     private fun handleIncomingFileIntent(intent: Intent?) {
         if (intent == null) return
         val action = intent.action
-        val uri: android.net.Uri? = when (action) {
-            Intent.ACTION_VIEW -> intent.data
-            Intent.ACTION_SEND -> {
-                if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU) {
-                    intent.getParcelableExtra(Intent.EXTRA_STREAM, android.net.Uri::class.java)
-                } else {
-                    @Suppress("DEPRECATION")
-                    intent.getParcelableExtra(Intent.EXTRA_STREAM)
-                }
+        if (action != Intent.ACTION_VIEW && action != Intent.ACTION_SEND && action != Intent.ACTION_SEND_MULTIPLE) return
+        val share = com.example.gemini.data.files.IncomingShare
+        // links (OAuth callbacks, web pages) are not files
+        val uris = share.urisOf(intent).filter { it.scheme == "content" || it.scheme == "file" }
+        if (uris.isEmpty()) {
+            if (action == Intent.ACTION_SEND) {
+                val text = intent.getCharSequenceExtra(Intent.EXTRA_TEXT)?.toString()
+                if (!text.isNullOrBlank()) share.offer(listOf(share.textItem(text, intent.getStringExtra(Intent.EXTRA_SUBJECT))))
             }
-
-            else -> null
+            return
         }
-
-        if (uri != null) {
-            val intentMime = intent.type?.lowercase() ?: ""
-            val crMime = try {
-                contentResolver.getType(uri)?.lowercase()
-            } catch (_: Exception) {
-                null
-            } ?: ""
-            val resolvedMime = intentMime.ifBlank { crMime }
-            val uriPath = uri.path?.lowercase() ?: ""
-
-            var fileName: String? = null
-            if (uri.scheme == "content") {
-                try {
-                    contentResolver.query(uri, arrayOf(android.provider.OpenableColumns.DISPLAY_NAME), null, null, null)
-                        ?.use { cursor ->
-                            if (cursor.moveToFirst()) {
-                                val nameIdx = cursor.getColumnIndex(android.provider.OpenableColumns.DISPLAY_NAME)
-                                if (nameIdx != -1) {
-                                    fileName = cursor.getString(nameIdx)?.lowercase()
-                                }
-                            }
-                        }
+        val items = uris.map { share.describe(this, it, intent.type) }
+        if (items.size == 1) {
+            val item = items.first()
+            val lower = item.name.lowercase()
+            if (lower.endsWith(".antigem")) {
+                chatViewModel.loadSharedConversationFromUri(this, item.uri!!)
+                return
+            }
+            // a mini app package opened with / shared to "AntiGem" instead of "Mini app installer": install it
+            if (lower.endsWith(".agapp") || intent.type == com.example.gemini.data.miniapps.MiniAppSigning.MIME) {
+                startActivity(Intent(this, com.example.gemini.ui.miniapps.MiniAppInstallActivity::class.java).setAction(Intent.ACTION_VIEW)
+                    .setDataAndType(item.uri, com.example.gemini.data.miniapps.MiniAppSigning.MIME).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION))
+                return
+            }
+            // exported trajectories can arrive without the .antigem name: peek at the header
+            val kind = item.kind
+            if (kind == com.example.gemini.data.files.FileKind.DATA || kind == com.example.gemini.data.files.FileKind.TEXT ||
+                kind == com.example.gemini.data.files.FileKind.BINARY
+            ) {
+                val header = try {
+                    contentResolver.openInputStream(item.uri!!)?.bufferedReader(Charsets.UTF_8)?.use {
+                        val chars = CharArray(150)
+                        val read = it.read(chars, 0, 150)
+                        if (read > 0) String(chars, 0, read) else ""
+                    } ?: ""
                 } catch (_: Exception) {
+                    ""
+                }
+                if (header.contains("\"antigem_trajectory\"")) {
+                    chatViewModel.loadSharedConversationFromUri(this, item.uri!!)
+                    return
                 }
             }
-            val displayName =
-                fileName ?: uri.lastPathSegment?.substringAfterLast('/')?.lowercase() ?: uriPath.substringAfterLast('/')
+        }
+        share.offer(items)
+    }
 
-            val isMarkdown =
-                resolvedMime.contains("markdown") || displayName.endsWith(".md") || displayName.endsWith(".markdown") || uriPath.endsWith(
-                    ".md"
-                ) || uriPath.endsWith(".markdown")
-            val isAntigem =
-                displayName.endsWith(".antigem") || displayName.endsWith(".jsonl.antigem") || uriPath.endsWith(".antigem") || uriPath.endsWith(
-                    ".jsonl.antigem"
+    /** "Open in code editor" from the share dialog. */
+    private fun openIncomingInEditor(item: com.example.gemini.data.files.IncomingItem) {
+        val uri = item.uri
+        when {
+            item.text != null -> {
+                com.example.gemini.data.daemon.TermuxDaemonManager.openOrSelectTab(
+                    path = "shared-text:${System.currentTimeMillis()}/${item.name}",
+                    name = item.name,
+                    content = item.text,
+                    isExternal = true
                 )
-
-            when {
-                isMarkdown -> {
-                    chatViewModel.loadMarkdownFromUri(this, uri)
-                }
-
-                isAntigem -> {
-                    chatViewModel.loadSharedConversationFromUri(this, uri)
-                }
-
-                resolvedMime.startsWith("text/") || resolvedMime.contains("json") || resolvedMime.contains("javascript") ||
-                        resolvedMime.contains("xml") || resolvedMime.contains("sql") || resolvedMime.contains("html") ||
-                        resolvedMime.contains("css") || resolvedMime.contains("x-sh") || resolvedMime.contains("script") ||
-                        resolvedMime.contains("code") || displayName.endsWith(".html") || displayName.endsWith(".htm") ||
-                        displayName.endsWith(".js") || displayName.endsWith(".ts") || displayName.endsWith(".py") ||
-                        displayName.endsWith(".json") || displayName.endsWith(".txt") || displayName.endsWith(".xml") -> {
-                    chatViewModel.openFileInIdeDirectly(this, uri)
-                }
-
-                else -> {
-                    // Probe if text or antigem trajectory header
-                    try {
-                        val headerSample = contentResolver.openInputStream(uri)?.bufferedReader(Charsets.UTF_8)?.use {
-                            val chars = CharArray(150)
-                            val read = it.read(chars, 0, 150)
-                            if (read > 0) String(chars, 0, read) else ""
-                        } ?: ""
-                        if (headerSample.contains("\"antigem_trajectory\"")) {
-                            chatViewModel.loadSharedConversationFromUri(this, uri)
-                        } else {
-                            chatViewModel.openFileInIdeDirectly(this, uri)
-                        }
-                    } catch (_: Exception) {
-                        chatViewModel.openFileInIdeDirectly(this, uri)
+                chatViewModel.requestViewMode("IDE")
+            }
+            // the IDE's image viewer reads a file path: keep a private copy for it
+            item.kind == com.example.gemini.data.files.FileKind.IMAGE && uri != null -> lifecycleScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+                try {
+                    val dir = java.io.File(cacheDir, "shared_open").apply { mkdirs() }
+                    val dest = java.io.File(dir, item.name)
+                    contentResolver.openInputStream(uri)?.use { input -> dest.outputStream().use { input.copyTo(it) } }
+                    kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
+                        com.example.gemini.data.daemon.TermuxDaemonManager.openOrSelectTab(dest.absolutePath, item.name, "")
+                        chatViewModel.requestViewMode("IDE")
+                    }
+                } catch (e: Exception) {
+                    kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
+                        com.example.gemini.ui.components.AppToastHelper.showToast("Could not open ${item.name}", com.example.gemini.ui.components.ChatToastType.ERROR)
                     }
                 }
             }
+            uri != null -> chatViewModel.openFileInIdeDirectly(this, uri)
         }
     }
 }

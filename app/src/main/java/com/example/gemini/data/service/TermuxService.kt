@@ -50,6 +50,8 @@ open class TermuxService : Service(), LifecycleOwner, ViewModelStoreOwner, Saved
     private var wakeLock: PowerManager.WakeLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
     private var currentSessionCount: Int = 0
+    /** Run panel / IDE commands still running (they keep this service, and so the app, alive). */
+    private var currentRunCount: Int = 0
 
     private val serviceScope = CoroutineScope(Dispatchers.Main + SupervisorJob())
 
@@ -61,6 +63,18 @@ open class TermuxService : Service(), LifecycleOwner, ViewModelStoreOwner, Saved
         const val ACTION_WAKE_LOCK = "com.termux.service_wake_lock"
         const val ACTION_WAKE_UNLOCK = "com.termux.service_wake_unlock"
         const val ACTION_STOP_SERVICE = "com.termux.service_stop"
+
+        /** True from the service's onCreate to its onDestroy. */
+        @Volatile
+        var isRunning = false
+            private set
+
+        /**
+         * The "AntiGem moved to ai.antigem" notice was closed while this service runs: leaving and reopening the app
+         * doesn't show it again. Cleared when the service stops, so the next app start shows it again.
+         */
+        @Volatile
+        var moveNoticeShown = false
 
         fun start(context: Context) {
             val intent = Intent(context, com.termux.app.TermuxService::class.java)
@@ -94,6 +108,7 @@ open class TermuxService : Service(), LifecycleOwner, ViewModelStoreOwner, Saved
 
     override fun onCreate() {
         super.onCreate()
+        isRunning = true
         savedStateRegistryController.performRestore(null)
         lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_CREATE)
         lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_START)
@@ -131,6 +146,8 @@ open class TermuxService : Service(), LifecycleOwner, ViewModelStoreOwner, Saved
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onDestroy() {
+        isRunning = false
+        moveNoticeShown = false
         serviceScope.cancel()
         actionReleaseWakeLock()
 
@@ -150,8 +167,14 @@ open class TermuxService : Service(), LifecycleOwner, ViewModelStoreOwner, Saved
 
     private fun observeTerminalSessions() {
         serviceScope.launch {
-            LocalTerminalManager.sessions.collect { sessions ->
-                currentSessionCount = sessions.size
+            kotlinx.coroutines.flow.combine(
+                LocalTerminalManager.sessions,
+                com.example.gemini.data.run.RunManager.runs
+            ) { sessions, runs ->
+                sessions.size to runs.count { it.status == com.example.gemini.data.run.RunStatus.RUNNING }
+            }.collect { (sessions, running) ->
+                currentSessionCount = sessions
+                currentRunCount = running
                 updateNotification()
             }
         }
@@ -184,7 +207,8 @@ open class TermuxService : Service(), LifecycleOwner, ViewModelStoreOwner, Saved
     private fun buildNotification(): Notification {
         val wakeLockHeld = wakeLock != null
 
-        val sessionText = "$currentSessionCount " + if (currentSessionCount == 1) "session" else "sessions"
+        val sessionText = "$currentSessionCount " + (if (currentSessionCount == 1) "session" else "sessions") +
+            (if (currentRunCount > 0) " · $currentRunCount running" else "")
         val notificationText = if (wakeLockHeld) "$sessionText (wake lock held)" else sessionText
 
         val launchIntent = Intent(this, MainActivity::class.java).apply {

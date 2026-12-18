@@ -49,11 +49,11 @@ import com.example.gemini.ui.components.ClaudeAccent
 /** Color of a permission mode (chip, picker icon). */
 @Composable
 fun permissionModeColor(mode: String): Color = when (mode) {
-    "plan" -> Color(0xFF0EA5E9)
-    "acceptEdits" -> Color(0xFF16A34A)
-    "auto" -> Color(0xFF8B5CF6)
-    "bypassPermissions" -> Color(0xFFDC2626)
-    "dontAsk" -> Color(0xFFD97706)
+    "plan" -> com.example.gemini.theme.AppColors.accentTeal
+    "acceptEdits" -> com.example.gemini.theme.AppColors.success
+    "auto" -> com.example.gemini.theme.AppColors.accentAlt
+    "bypassPermissions" -> com.example.gemini.theme.AppColors.danger
+    "dontAsk" -> com.example.gemini.theme.AppColors.warning
     else -> MaterialTheme.colorScheme.onSurface.copy(alpha = 0.75f)
 }
 
@@ -66,10 +66,10 @@ fun permissionModeIcon(mode: String): ImageVector = when (mode) {
     else -> Icons.Outlined.PanTool
 }
 
-/** Bottom sheet shell shared by the Claude chat pickers. */
+/** Bottom sheet shell shared by the chat pickers (Claude Code's, and OpenCode's with [agent]). */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun ClaudePickerSheet(title: String, detail: String, onDismiss: () -> Unit, content: @Composable ColumnScope.() -> Unit) {
+internal fun ClaudePickerSheet(title: String, detail: String, onDismiss: () -> Unit, agent: AgentKind = AgentKind.CLAUDE, content: @Composable ColumnScope.() -> Unit) {
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         containerColor = MaterialTheme.colorScheme.background,
@@ -79,7 +79,7 @@ private fun ClaudePickerSheet(title: String, detail: String, onDismiss: () -> Un
         Column(
             Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(horizontal = 18.dp).padding(bottom = 22.dp).navigationBarsPadding()
         ) {
-            AgentSheetHeader(AgentKind.CLAUDE, title, detail)
+            AgentSheetHeader(agent, title, detail)
             Spacer(Modifier.height(14.dp))
             Column(verticalArrangement = Arrangement.spacedBy(8.dp), content = content)
         }
@@ -88,7 +88,7 @@ private fun ClaudePickerSheet(title: String, detail: String, onDismiss: () -> Un
 
 /** One choice in a picker sheet: tinted icon (or custom leading), title, description, selected state. */
 @Composable
-private fun PickerOption(
+internal fun PickerOption(
     title: String,
     description: String,
     color: Color,

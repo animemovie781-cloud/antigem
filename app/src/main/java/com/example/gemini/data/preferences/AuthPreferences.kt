@@ -13,6 +13,25 @@ private val Context.dataStore by preferencesDataStore(name = "auth_prefs")
 
 class AuthPreferences(private val context: Context) {
 
+    data class PcOverride(
+        val pcId: String,
+        val pcName: String,
+        val host: String,
+        val sshPort: Int,
+        val user: String,
+        val bridgePort: Int,
+        val hubPort: Int,
+        val token: String,
+        val privateKey: String,
+        /** JSch server_host_key list matching the host key pinned at pairing. */
+        val hostKeyAlgorithms: String,
+        /** The PC lets this phone's key open a shell ("Allow terminal from phone" in VS Code): checked at every connect. */
+        val shellAllowed: Boolean = false,
+    ) {
+        val bridgeUrl get() = "http://127.0.0.1:$bridgePort"
+        val hubUrl get() = "http://127.0.0.1:$hubPort"
+    }
+
     companion object {
         val ACCESS_TOKEN = stringPreferencesKey("access_token")
         val REFRESH_TOKEN = stringPreferencesKey("refresh_token")
@@ -65,6 +84,7 @@ class AuthPreferences(private val context: Context) {
         val IS_FLOATING_SWITCHER_ENABLED = androidx.datastore.preferences.core.booleanPreferencesKey("is_floating_switcher_enabled")
         val FLOATING_SWITCHER_ORIENTATION = stringPreferencesKey("floating_switcher_orientation")
         val FLOATING_SWITCHER_ITEMS = stringPreferencesKey("floating_switcher_items")
+        val CHAT_HEADER_ITEMS = stringPreferencesKey("chat_header_items")
         val FLOATING_SWITCHER_AUTO_COLLAPSE_SEC = androidx.datastore.preferences.core.intPreferencesKey("floating_switcher_auto_collapse_sec")
         val FLOATING_SWITCHER_POS_X = androidx.datastore.preferences.core.floatPreferencesKey("floating_switcher_pos_x")
         val FLOATING_SWITCHER_POS_Y = androidx.datastore.preferences.core.floatPreferencesKey("floating_switcher_pos_y")
@@ -86,6 +106,12 @@ class AuthPreferences(private val context: Context) {
         /** The app's Claude Code launcher (glibc loader); Claude's updater never touches it. */
         const val DEFAULT_CLAUDE_BINARY_PATH = "~/../usr/bin/claude"
         const val DEFAULT_UBUNTU_CLAUDE_BINARY_PATH = "/root/.local/bin/claude"
+        /** Where the official OpenCode installer (and the app's own installer) puts it. */
+        const val DEFAULT_OPENCODE_BINARY_PATH = "~/.opencode/bin/opencode"
+        const val DEFAULT_UBUNTU_OPENCODE_BINARY_PATH = "/root/.opencode/bin/opencode"
+        /** Codex: the Termux package (`pkg install codex`) on com.termux; the official build's ~/.local/bin in Ubuntu. */
+        const val DEFAULT_CODEX_BINARY_PATH = "~/../usr/bin/codex"
+        const val DEFAULT_UBUNTU_CODEX_BINARY_PATH = "/root/.local/bin/codex"
 
         const val TOKEN_PREFIX = "x-ag"
         const val TOKEN_SUFFIX = "_9qx"
@@ -107,8 +133,47 @@ class AuthPreferences(private val context: Context) {
             return sb.toString()
         }
 
+        /**
+         * Connect to PC: while a paired PC is in use, the connection settings below come from it (Server mode through an
+         * SSH tunnel to its bridge) instead of what the user saved, which stays untouched for "Use this phone".
+         * Set from the preferences at start (see PcConnect.loadOverride); null = no PC in use.
+         */
         @Volatile
-        var currentSecurityToken: String = ""
+        var pcOverride: PcOverride? = null
+
+        @Volatile
+        private var storedSecurityToken: String = ""
+
+        var currentSecurityToken: String
+            get() = pcOverride?.token?.takeIf { it.length == TOKEN_LENGTH } ?: storedSecurityToken
+            set(value) { storedSecurityToken = value }
+
+        // ---- Server mode: an extra header the reverse proxy (nginx / Apache / Caddy) in front of the server checks ----
+        const val DEFAULT_EDGE_HEADER_NAME = "X-AntiGem-Key"
+        const val EDGE_VALUE_LENGTH = 20
+        private const val EDGE_CHARSET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
+
+        @Volatile
+        var currentEdgeHeaderName: String = DEFAULT_EDGE_HEADER_NAME
+        @Volatile
+        var currentEdgeHeaderValue: String = ""
+
+        fun generateEdgeHeaderValue(): String {
+            val sb = StringBuilder(EDGE_VALUE_LENGTH)
+            for (i in 0 until EDGE_VALUE_LENGTH) sb.append(EDGE_CHARSET[secureRandom.nextInt(EDGE_CHARSET.length)])
+            return sb.toString()
+        }
+
+        /** Header names: letters, digits and dashes (no underscore: nginx drops those unless told not to). */
+        fun isValidEdgeName(name: String) = name.isNotBlank() && name.length <= 64 && name.all { it.isLetterOrDigit() && it.code < 128 || it == '-' }
+        fun isValidEdgeValue(value: String) = value.length in 8..200 && value.all { it.code in 33..126 && it != '"' && it != '\\' && it != '\'' }
+
+        /** The extra proxy header to send to a server, or null when it is off (local mode, or no value set). */
+        fun edgeHeader(): Pair<String, String>? {
+            val n = currentEdgeHeaderName.trim()
+            val v = currentEdgeHeaderValue
+            return if (currentRemoteMode && !currentRemoteTunnel && n.isNotEmpty() && v.isNotEmpty()) n to v else null
+        }
 
         val currentFramedHeader: String
             get() = buildFramedHeader(currentSecurityToken)
@@ -125,13 +190,131 @@ class AuthPreferences(private val context: Context) {
         fun migrateBridgeUrl(url: String): String = if (url.trimEnd('/') == LEGACY_BRIDGE_HTTP_URL) DEFAULT_BRIDGE_HTTP_URL else url
 
         @Volatile
-        var currentHubUrl: String = DEFAULT_HUB_URL
+        private var storedHubUrl: String = DEFAULT_HUB_URL
 
         @Volatile
-        var currentBridgeHttpUrl: String = DEFAULT_BRIDGE_HTTP_URL
+        private var storedBridgeHttpUrl: String = DEFAULT_BRIDGE_HTTP_URL
+
+        var currentHubUrl: String
+            get() = pcOverride?.hubUrl ?: storedHubUrl
+            set(value) { storedHubUrl = value }
+
+        var currentBridgeHttpUrl: String
+            get() = pcOverride?.bridgeUrl ?: storedBridgeHttpUrl
+            set(value) { storedBridgeHttpUrl = value }
 
         val currentBridgeWsUrl: String
             get() = toWsUrl(currentBridgeHttpUrl)
+
+        /**
+         * True when the bridge and the agents run on another machine (a VPS) that the app reaches over the
+         * network and manages over SSH. Everything local to the phone (starting the bridge in the phone's own
+         * Linux, the phone's file system as the project store, ...) is then switched off.
+         */
+        @Volatile
+        private var storedRemoteModeValue: Boolean = false
+
+        var currentRemoteMode: Boolean
+            get() = pcOverride != null || storedRemoteModeValue
+            set(value) { storedRemoteModeValue = value }
+
+        /** Server mode as the user set it in Settings > Servers (a PC in use aside). */
+        val storedRemoteMode: Boolean get() = storedRemoteModeValue
+
+        /**
+         * The terminal and Run configurations open a shell on the other machine over SSH: in Server mode, and with a PC in
+         * use only when the PC allows it (otherwise they run in this phone's own terminal).
+         */
+        val remoteShell: Boolean get() = pcOverride?.shellAllowed ?: currentRemoteMode
+
+        /**
+         * Server mode through an SSH tunnel: the bridge and the hub listen only on the server's 127.0.0.1 and the app
+         * forwards the same ports on this phone's 127.0.0.1 to them over the SSH connection. No open ports, no domain,
+         * no reverse proxy. Only meaningful while [currentRemoteMode] is on.
+         */
+        @Volatile
+        private var storedRemoteTunnel: Boolean = false
+
+        var currentRemoteTunnel: Boolean
+            get() = pcOverride != null || storedRemoteTunnel
+            set(value) { storedRemoteTunnel = value }
+
+        @Volatile
+        private var storedSshPrivateKey: String = ""
+
+        @Volatile
+        private var storedSshKeyPassphrase: String = ""
+
+        /** SSH private key (PEM/OpenSSH text) and its passphrase, used for the server connection when set. */
+        var currentSshPrivateKey: String
+            get() = pcOverride?.privateKey ?: storedSshPrivateKey
+            set(value) { storedSshPrivateKey = value }
+
+        var currentSshKeyPassphrase: String
+            get() = if (pcOverride != null) "" else storedSshKeyPassphrase
+            set(value) { storedSshKeyPassphrase = value }
+
+        /**
+         * Turns what the user typed into a base URL: `a.xyz.com` -> `http://a.xyz.com:<defaultPort>`,
+         * `https://a.xyz.com` stays on 443, `1.2.3.4:9000` -> `http://1.2.3.4:9000`, a trailing path is kept
+         * (reverse proxy under a sub path) and a trailing slash dropped. Returns null when it is not a usable address.
+         */
+        fun normalizeServerUrl(raw: String, defaultPort: Int): String? {
+            var text = raw.trim()
+            if (text.isEmpty()) return null
+            val hasScheme = text.startsWith("http://", ignoreCase = true) || text.startsWith("https://", ignoreCase = true)
+            if (text.contains("://") && !hasScheme) return null
+            if (!hasScheme) text = "http://$text"
+            val uri = try { java.net.URI(text) } catch (_: Exception) { return null }
+            val scheme = uri.scheme?.lowercase() ?: return null
+            val host = uri.host?.takeIf { it.isNotBlank() } ?: return null
+            if (uri.userInfo != null) return null
+            val portPart = when {
+                uri.port > 0 -> ":${uri.port}"
+                !hasScheme -> ":$defaultPort"
+                else -> ""
+            }
+            val hostPart = if (host.contains(":") && !host.startsWith("[")) "[$host]" else host
+            val path = (uri.rawPath ?: "").trimEnd('/')
+            return "$scheme://$hostPart$portPart$path"
+        }
+
+        /** Host part of a saved server URL (for the SSH default and for display). */
+        fun hostOf(url: String): String = try {
+            java.net.URI(url).host.orEmpty().removePrefix("[").removeSuffix("]")
+        } catch (_: Exception) { "" }
+
+        /**
+         * Attachment/artifact addresses saved while the bridge was on this phone point at 127.0.0.1; once the bridge is
+         * on a server they must go to the server. Anything else is returned unchanged.
+         */
+        fun rebaseBridgeUrl(url: String): String {
+            val uri = runCatching { java.net.URI(url) }.getOrNull() ?: return url
+            val host = uri.host ?: return url
+            if (!isLoopbackHost(host)) return url
+            val bridge = currentBridgeHttpUrl.trimEnd('/')
+            if (isLoopbackHost(hostOf(bridge))) return url
+            val tail = (uri.rawPath ?: "") + (uri.rawQuery?.let { "?$it" } ?: "")
+            return bridge + tail
+        }
+
+        /** True when [url] points at the configured bridge (its files need the security header). */
+        fun isBridgeUrl(url: String): Boolean {
+            val a = runCatching { java.net.URI(url) }.getOrNull() ?: return false
+            val b = runCatching { java.net.URI(currentBridgeHttpUrl) }.getOrNull() ?: return false
+            val portA = if (a.port > 0) a.port else if (a.scheme == "https") 443 else 80
+            val portB = if (b.port > 0) b.port else if (b.scheme == "https") 443 else 80
+            return a.host.equals(b.host, ignoreCase = true) && portA == portB
+        }
+
+        /** The bridge is on another machine (Remote mode, or any non-loopback address): use network-grade timeouts. */
+        fun isRemoteEndpoint(): Boolean =
+            currentRemoteMode || !isLoopbackHost(hostOf(currentBridgeHttpUrl)) || !isLoopbackHost(hostOf(currentHubUrl))
+
+        fun isLoopbackHost(host: String): Boolean {
+            val h = host.lowercase()
+            return h == "localhost" || h == "127.0.0.1" || h == "::1" || h == "0.0.0.0"
+        }
 
         fun toWsUrl(httpUrl: String): String = when {
             httpUrl.startsWith("https://") -> httpUrl.replaceFirst("https://", "wss://")
@@ -152,12 +335,30 @@ class AuthPreferences(private val context: Context) {
         com.example.gemini.data.remote.inspector.NetworkInspectorManager.isEnabled = inspectorOn
         com.example.gemini.data.remote.inspector.NetworkInspectorManager.isFloatingBubbleEnabled = inspectorFloating
 
+        currentRemoteMode = syncPrefs.getBoolean("remote_mode", false)
+        currentRemoteTunnel = syncPrefs.getBoolean("remote_tunnel", false)
+        currentSshPrivateKey = syncPrefs.getString("ssh_private_key", "") ?: ""
+        currentSshKeyPassphrase = syncPrefs.getString("ssh_key_passphrase", "") ?: ""
+
         var token = syncPrefs.getString("security_token", null)
         if (token.isNullOrBlank() || token.length != TOKEN_LENGTH) {
             token = generateRandomToken()
             syncPrefs.edit().putString("security_token", token).apply()
         }
         currentSecurityToken = token
+        currentEdgeHeaderName = syncPrefs.getString("edge_header_name", null)?.takeIf { it.isNotBlank() } ?: DEFAULT_EDGE_HEADER_NAME
+        currentEdgeHeaderValue = syncPrefs.getString("edge_header_value", "") ?: ""
+        // the PC in use (Connect to PC), unless one is set already: its address and token may have been refreshed since
+        val pc = runCatching { com.example.gemini.data.pc.PcConnect.loadOverride(syncPrefs) }.getOrNull()
+        if (pc == null || pcOverride?.pcId != pc.pcId) pcOverride = pc
+    }
+
+    fun getEdgeHeaderSync(): Pair<String, String> = currentEdgeHeaderName to currentEdgeHeaderValue
+
+    fun saveEdgeHeaderSync(name: String, value: String) {
+        currentEdgeHeaderName = name.trim().ifBlank { DEFAULT_EDGE_HEADER_NAME }
+        currentEdgeHeaderValue = value.trim()
+        syncPrefs.edit().putString("edge_header_name", currentEdgeHeaderName).putString("edge_header_value", currentEdgeHeaderValue).commit()
     }
 
     val groupChatsByWorkspace: Flow<Boolean> = context.dataStore.data.map { it[GROUP_CHATS_BY_WORKSPACE] ?: false }
@@ -175,13 +376,13 @@ class AuthPreferences(private val context: Context) {
     val agyBridgeHttpUrl: Flow<String> = context.dataStore.data.map { 
         val url = it[AGY_BRIDGE_HTTP_URL]?.let(::migrateBridgeUrl) ?: DEFAULT_BRIDGE_HTTP_URL
         currentBridgeHttpUrl = url
-        url
+        pcOverride?.bridgeUrl ?: url
     }
     val agyBridgeWsUrl: Flow<String> = agyBridgeHttpUrl.map { toWsUrl(it) }
     val agyHubUrl: Flow<String> = context.dataStore.data.map { 
         val url = it[AGY_HUB_URL]?.let(::migrateHubUrl) ?: DEFAULT_HUB_URL
         currentHubUrl = url
-        url
+        pcOverride?.hubUrl ?: url
     }
 
     val accessToken: Flow<String?> = context.dataStore.data.map { it[ACCESS_TOKEN] }
@@ -215,7 +416,7 @@ class AuthPreferences(private val context: Context) {
             }
         } catch (_: Exception) {}
 
-        return "SYSTEM"
+        return "DARK"
     }
 
     val enabledModelIds: Flow<Set<String>?> = context.dataStore.data.map { it[ENABLED_MODELS] }
@@ -228,7 +429,7 @@ class AuthPreferences(private val context: Context) {
     /** Wavy-line dividers in chats: a new day ("Sat, Oct 10") and model switches ("Switched to …"). */
     val chatDividersEnabled: Flow<Boolean> = context.dataStore.data.map { it[CHAT_DIVIDERS_ENABLED] ?: true }
     val themeMode: Flow<String> = context.dataStore.data.map { prefs ->
-        val mode = prefs[APP_THEME_MODE] ?: "SYSTEM"
+        val mode = prefs[APP_THEME_MODE] ?: "DARK"
         if (syncPrefs.getString("app_theme_mode", null) != mode) {
             syncPrefs.edit().putString("app_theme_mode", mode).apply()
         }
@@ -268,10 +469,11 @@ class AuthPreferences(private val context: Context) {
         th
     }
 
-    val termuxSshHost: Flow<String> = context.dataStore.data.map { it[TERMUX_SSH_HOST] ?: "127.0.0.1" }
-    val termuxSshPort: Flow<Int> = context.dataStore.data.map { it[TERMUX_SSH_PORT]?.toIntOrNull() ?: 8022 }
-    val termuxSshUser: Flow<String> = context.dataStore.data.map { it[TERMUX_SSH_USER] ?: "root" }
-    val termuxSshPass: Flow<String> = context.dataStore.data.map { it[TERMUX_SSH_PASS] ?: "root" }
+    // a PC in use (Connect to PC) is the SSH server; its login is this phone's key, never a password
+    val termuxSshHost: Flow<String> = context.dataStore.data.map { pcOverride?.host ?: it[TERMUX_SSH_HOST] ?: "127.0.0.1" }
+    val termuxSshPort: Flow<Int> = context.dataStore.data.map { pcOverride?.sshPort ?: it[TERMUX_SSH_PORT]?.toIntOrNull() ?: 8022 }
+    val termuxSshUser: Flow<String> = context.dataStore.data.map { pcOverride?.user ?: it[TERMUX_SSH_USER] ?: "root" }
+    val termuxSshPass: Flow<String> = context.dataStore.data.map { if (pcOverride != null) "" else it[TERMUX_SSH_PASS] ?: "root" }
     val isTerminalToolEnabled: Flow<Boolean> = context.dataStore.data.map { it[IS_TERMINAL_TOOL_ENABLED] ?: false }
     val isAutoExecuteTerminal: Flow<Boolean> = context.dataStore.data.map { it[AUTO_EXECUTE_TERMINAL] ?: true }
 
@@ -460,6 +662,130 @@ class AuthPreferences(private val context: Context) {
         }
     }
 
+    fun isRemoteModeSync(): Boolean = currentRemoteMode
+
+    fun saveRemoteModeSync(enabled: Boolean) {
+        currentRemoteMode = enabled
+        syncPrefs.edit().putBoolean("remote_mode", enabled).commit()
+    }
+
+    fun saveRemoteTunnelSync(enabled: Boolean) {
+        currentRemoteTunnel = enabled
+        syncPrefs.edit().putBoolean("remote_tunnel", enabled).commit()
+    }
+
+    /** A port on the server that the app makes reachable on this phone's 127.0.0.1 over SSH (e.g. `npm run dev`). */
+    data class PortForward(val serverPort: Int, val localPort: Int, val name: String, val enabled: Boolean)
+
+    fun getPortForwardsSync(): List<PortForward> = runCatching {
+        val arr = org.json.JSONArray(syncPrefs.getString("port_forwards_json", "[]"))
+        (0 until arr.length()).mapNotNull { i ->
+            val o = arr.getJSONObject(i)
+            val sp = o.optInt("server", 0)
+            if (sp !in 1..65535) null
+            else PortForward(sp, o.optInt("local", sp).takeIf { it in 1..65535 } ?: sp, o.optString("name"), o.optBoolean("on", true))
+        }
+    }.getOrDefault(emptyList())
+
+    fun savePortForwardsSync(list: List<PortForward>) {
+        val arr = org.json.JSONArray()
+        list.forEach {
+            arr.put(org.json.JSONObject().put("server", it.serverPort).put("local", it.localPort).put("name", it.name).put("on", it.enabled))
+        }
+        syncPrefs.edit().putString("port_forwards_json", arr.toString()).commit()
+    }
+
+    /** Named connection profiles the user saved by hand ("remote" = server mode, otherwise local). Stored as JSON on the phone. */
+    fun listProfiles(remote: Boolean): List<org.json.JSONObject> = runCatching {
+        val arr = org.json.JSONArray(syncPrefs.getString("profiles_json", "[]"))
+        (0 until arr.length()).map { arr.getJSONObject(it) }.filter { it.optBoolean("remote") == remote }
+    }.getOrDefault(emptyList())
+
+    fun saveProfile(remote: Boolean, name: String, data: org.json.JSONObject) {
+        val arr = runCatching { org.json.JSONArray(syncPrefs.getString("profiles_json", "[]")) }.getOrDefault(org.json.JSONArray())
+        val out = org.json.JSONArray()
+        for (i in 0 until arr.length()) {
+            val o = arr.getJSONObject(i)
+            if (!(o.optBoolean("remote") == remote && o.optString("name") == name)) out.put(o)
+        }
+        out.put(data.put("name", name).put("remote", remote))
+        syncPrefs.edit().putString("profiles_json", out.toString()).apply()
+    }
+
+    fun deleteProfile(remote: Boolean, name: String) {
+        val arr = runCatching { org.json.JSONArray(syncPrefs.getString("profiles_json", "[]")) }.getOrDefault(org.json.JSONArray())
+        val out = org.json.JSONArray()
+        for (i in 0 until arr.length()) {
+            val o = arr.getJSONObject(i)
+            if (!(o.optBoolean("remote") == remote && o.optString("name") == name)) out.put(o)
+        }
+        syncPrefs.edit().putString("profiles_json", out.toString()).remove("profile_remote").remove("profile_local").apply()
+    }
+
+    fun saveSshKeySync(privateKey: String, passphrase: String) {
+        currentSshPrivateKey = privateKey.trim()
+        currentSshKeyPassphrase = passphrase
+        syncPrefs.edit()
+            .putString("ssh_private_key", currentSshPrivateKey)
+            .putString("ssh_key_passphrase", passphrase)
+            .commit()
+    }
+
+    /** Paths ON THE SERVER (blank = automatic: the bridge the app installs, `agy`/`claude` found by the bridge). */
+    fun getRemoteBridgeBinSync(): String = syncPrefs.getString("remote_bridge_bin", "") ?: ""
+    fun getRemoteAgyBinSync(): String = syncPrefs.getString("remote_agy_bin", "") ?: ""
+    fun getRemoteClaudeBinSync(): String = syncPrefs.getString("remote_claude_bin", "") ?: ""
+    fun getRemoteOpenCodeBinSync(): String = syncPrefs.getString("remote_opencode_bin", "") ?: ""
+    fun getRemoteCodexBinSync(): String = syncPrefs.getString("remote_codex_bin", "") ?: ""
+
+    fun saveRemoteBinariesSync(bridge: String, agy: String, claude: String, openCode: String = getRemoteOpenCodeBinSync(), codex: String = getRemoteCodexBinSync()) {
+        syncPrefs.edit()
+            .putString("remote_bridge_bin", bridge.trim())
+            .putString("remote_agy_bin", agy.trim())
+            .putString("remote_claude_bin", claude.trim())
+            .putString("remote_opencode_bin", openCode.trim())
+            .putString("remote_codex_bin", codex.trim())
+            .apply()
+    }
+
+    /** Ports/bind the bridge LISTENS on at the server (blank = derived from the URLs). */
+    fun getRemoteListenSync(): Triple<String, String, String> = Triple(
+        syncPrefs.getString("remote_listen_bridge_port", "") ?: "",
+        syncPrefs.getString("remote_listen_hub_port", "") ?: "",
+        syncPrefs.getString("remote_listen_bind", "") ?: ""
+    )
+
+    fun saveRemoteListenSync(bridgePort: String, hubPort: String, bind: String) {
+        syncPrefs.edit()
+            .putString("remote_listen_bridge_port", bridgePort.trim())
+            .putString("remote_listen_hub_port", hubPort.trim())
+            .putString("remote_listen_bind", bind.trim())
+            .apply()
+    }
+
+    /** Remote mode: let the server's `adb` reach this phone's adb daemon through an SSH reverse tunnel. */
+    fun isAdbTunnelEnabledSync(): Boolean = syncPrefs.getBoolean("adb_tunnel_enabled", false)
+
+    fun getAdbTunnelPortsSync(): Pair<Int, Int> = Pair(
+        syncPrefs.getInt("adb_tunnel_connect_port", 15555),
+        syncPrefs.getInt("adb_tunnel_pair_port", 15556)
+    )
+
+    fun saveAdbTunnelSync(enabled: Boolean, connectPort: Int, pairPort: Int) {
+        syncPrefs.edit()
+            .putBoolean("adb_tunnel_enabled", enabled)
+            .putInt("adb_tunnel_connect_port", connectPort)
+            .putInt("adb_tunnel_pair_port", pairPort)
+            .apply()
+    }
+
+    /** Where on the server the app keeps the bridge it uploads and starts (relative to the SSH user's home). */
+    fun getRemoteInstallDirSync(): String = syncPrefs.getString("remote_install_dir", ".antigem") ?: ".antigem"
+
+    fun saveRemoteInstallDirSync(dir: String) {
+        syncPrefs.edit().putString("remote_install_dir", dir.trim().ifBlank { ".antigem" }).apply()
+    }
+
     suspend fun saveAgyHubUrl(url: String) {
         val trimmed = url.trim()
         if (trimmed.isNotBlank()) {
@@ -581,9 +907,9 @@ class AuthPreferences(private val context: Context) {
     }
 
     val floatingSwitcherOrientation: Flow<String> = context.dataStore.data
-        .map { it[FLOATING_SWITCHER_ORIENTATION] ?: "HORIZONTAL" }
+        .map { it[FLOATING_SWITCHER_ORIENTATION] ?: "VERTICAL" }
 
-    fun getFloatingSwitcherOrientationSync(): String = syncPrefs.getString("floating_switcher_orientation", "HORIZONTAL") ?: "HORIZONTAL"
+    fun getFloatingSwitcherOrientationSync(): String = syncPrefs.getString("floating_switcher_orientation", "VERTICAL") ?: "VERTICAL"
 
     suspend fun saveFloatingSwitcherOrientation(orientation: String) {
         syncPrefs.edit().putString("floating_switcher_orientation", orientation).apply()
@@ -592,23 +918,42 @@ class AuthPreferences(private val context: Context) {
 
     val floatingSwitcherItems: Flow<List<String>> = context.dataStore.data
         .map {
-            val raw = it[FLOATING_SWITCHER_ITEMS] ?: "chat,ide,terminal,browser,notes"
+            val raw = it[FLOATING_SWITCHER_ITEMS] ?: "chat,ide,terminal,browser,notes,files"
             withNotesSwitcherItem(raw.split(",").map { s -> s.trim() }.filter { s -> s.isNotEmpty() })
         }
 
     fun getFloatingSwitcherItemsSync(): List<String> {
-        val raw = syncPrefs.getString("floating_switcher_items", "chat,ide,terminal,browser,notes") ?: "chat,ide,terminal,browser,notes"
+        val raw = syncPrefs.getString("floating_switcher_items", "chat,ide,terminal,browser,notes,files") ?: "chat,ide,terminal,browser,notes,files"
         return withNotesSwitcherItem(raw.split(",").map { it.trim() }.filter { it.isNotEmpty() })
     }
 
-    /** Lists saved before Notes existed get it at the end, until the user customizes the switcher items themselves. */
-    private fun withNotesSwitcherItem(items: List<String>): List<String> =
-        if ("notes" in items || syncPrefs.getBoolean("floating_switcher_items_has_notes", false)) items else items + "notes"
+    /** Lists saved before Notes / Files existed get them at the end, until the user customizes the switcher items themselves. */
+    private fun withNotesSwitcherItem(items: List<String>): List<String> {
+        val withNotes = if ("notes" in items || syncPrefs.getBoolean("floating_switcher_items_has_notes", false)) items else items + "notes"
+        return if ("files" in withNotes || syncPrefs.getBoolean("floating_switcher_items_has_files", false)) withNotes else withNotes + "files"
+    }
 
     suspend fun saveFloatingSwitcherItems(items: List<String>) {
         val raw = items.joinToString(",")
-        syncPrefs.edit().putString("floating_switcher_items", raw).putBoolean("floating_switcher_items_has_notes", true).apply()
+        syncPrefs.edit().putString("floating_switcher_items", raw)
+            .putBoolean("floating_switcher_items_has_notes", true).putBoolean("floating_switcher_items_has_files", true).apply()
         context.dataStore.edit { it[FLOATING_SWITCHER_ITEMS] = raw }
+    }
+
+    /** Shortcut icons in the chat's top bar, in order ("newchat", "ide", "terminal", "browser", "notes", "files"); may be empty. */
+    val chatHeaderItems: Flow<List<String>> = context.dataStore.data
+        .map { parseChatHeaderItems(it[CHAT_HEADER_ITEMS] ?: syncPrefs.getString("chat_header_items", "newchat") ?: "newchat") }
+
+    fun getChatHeaderItemsSync(): List<String> =
+        parseChatHeaderItems(syncPrefs.getString("chat_header_items", "newchat") ?: "newchat")
+
+    private fun parseChatHeaderItems(raw: String): List<String> =
+        raw.split(",").map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+
+    suspend fun saveChatHeaderItems(items: List<String>) {
+        val raw = items.joinToString(",")
+        syncPrefs.edit().putString("chat_header_items", raw).apply()
+        context.dataStore.edit { it[CHAT_HEADER_ITEMS] = raw }
     }
 
     val floatingSwitcherAutoCollapseSec: Flow<Int> = context.dataStore.data
@@ -770,6 +1115,26 @@ class AuthPreferences(private val context: Context) {
         context.dataStore.edit { it[CLAUDE_BINARY_PATH] = trimmed }
     }
 
+    fun getDefaultOpenCodeBinaryPath(): String =
+        if (context.packageName == "com.termux") DEFAULT_OPENCODE_BINARY_PATH else DEFAULT_UBUNTU_OPENCODE_BINARY_PATH
+
+    fun getOpenCodeBinaryPathSync(): String =
+        syncPrefs.getString("opencode_binary_path", getDefaultOpenCodeBinaryPath()) ?: getDefaultOpenCodeBinaryPath()
+
+    fun saveOpenCodeBinaryPath(path: String) {
+        syncPrefs.edit().putString("opencode_binary_path", path.trim().ifBlank { getDefaultOpenCodeBinaryPath() }).apply()
+    }
+
+    fun getDefaultCodexBinaryPath(): String =
+        if (context.packageName == "com.termux") DEFAULT_CODEX_BINARY_PATH else DEFAULT_UBUNTU_CODEX_BINARY_PATH
+
+    fun getCodexBinaryPathSync(): String =
+        syncPrefs.getString("codex_binary_path", getDefaultCodexBinaryPath()) ?: getDefaultCodexBinaryPath()
+
+    fun saveCodexBinaryPath(path: String) {
+        syncPrefs.edit().putString("codex_binary_path", path.trim().ifBlank { getDefaultCodexBinaryPath() }).apply()
+    }
+
     val hasSeenTerminalLauncherOnboarding: Flow<Boolean> = context.dataStore.data.map {
         it[HAS_SEEN_TERMINAL_LAUNCHER_ONBOARDING] ?: false
     }
@@ -787,7 +1152,17 @@ class AuthPreferences(private val context: Context) {
     }
 
     val isTerminalLauncherEnabled: Flow<Boolean> = context.dataStore.data.map {
-        it[IS_TERMINAL_LAUNCHER_ENABLED] ?: true
+        it[IS_TERMINAL_LAUNCHER_ENABLED] ?: false
+    }
+
+    /**
+     * The separate terminal icon became opt-in. Returns true exactly once per install (and marks it done), so existing
+     * installs get the icon switched off one time and are asked again, with "hidden" preselected.
+     */
+    fun takeTerminalLauncherResetSync(): Boolean {
+        if (syncPrefs.getBoolean("terminal_launcher_optin_reset_v1", false)) return false
+        syncPrefs.edit().putBoolean("terminal_launcher_optin_reset_v1", true).apply()
+        return true
     }
 
     suspend fun setTerminalLauncherEnabled(enabled: Boolean) {

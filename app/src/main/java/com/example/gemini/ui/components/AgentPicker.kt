@@ -3,6 +3,8 @@ package com.example.gemini.ui.components
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Row
@@ -29,14 +31,24 @@ val ClaudeAccent = Color(0xFFD97757)
 /** Antigravity's color across the app (same blue as its settings group). */
 val AgyAccent = Color(0xFF3B82F6)
 
+/** OpenCode's color across the app. */
+val OpenCodeAccent = Color(0xFF10B981)
+
+/** Codex's color across the app. */
+val CodexAccent = Color(0xFF8B5CF6)
+
 fun AgentKind.label(): String = when (this) {
     AgentKind.AGY -> "Antigravity"
     AgentKind.CLAUDE -> "Claude Code"
+    AgentKind.OPENCODE -> "OpenCode"
+    AgentKind.CODEX -> "Codex"
 }
 
 fun AgentKind.accent(): Color = when (this) {
     AgentKind.AGY -> AgyAccent
     AgentKind.CLAUDE -> ClaudeAccent
+    AgentKind.OPENCODE -> OpenCodeAccent
+    AgentKind.CODEX -> CodexAccent
 }
 
 /**
@@ -57,6 +69,7 @@ fun AgentPicker(
         modifier = modifier
             .clip(shape)
             .border(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.3f), shape)
+            .horizontalScroll(rememberScrollState())
             .padding(3.dp),
         horizontalArrangement = Arrangement.spacedBy(3.dp),
         verticalAlignment = Alignment.CenterVertically
@@ -80,7 +93,8 @@ fun AgentPicker(
                     text = agent.label(),
                     fontSize = 13.sp,
                     fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Normal,
-                    color = if (isSelected) accent else MaterialTheme.colorScheme.onSurfaceVariant
+                    color = if (isSelected) accent else MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1
                 )
             }
         }

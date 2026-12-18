@@ -33,6 +33,11 @@ object LocalServerManager {
     private val _status = MutableStateFlow<LocalServerStatus>(LocalServerStatus.Idle)
     val status: StateFlow<LocalServerStatus> = _status.asStateFlow()
 
+    /** The SSH-managed remote server reports through the same status flow, so the existing UI needs no change. */
+    internal fun publishRemoteStatus(status: LocalServerStatus) {
+        _status.value = status
+    }
+
     private val _serverSession = MutableStateFlow<LocalPtySession?>(null)
     val serverSession: StateFlow<LocalPtySession?> = _serverSession.asStateFlow()
 
@@ -50,10 +55,19 @@ object LocalServerManager {
         val binBridge = File(LocalEnvironmentManager.getBinDir(context), "agy_ide_bridge")
         if (binBridge.exists()) return true
         return try {
-            context.assets.list("bin")?.contains("agy_ide_bridge") == true
+            context.assets.list("bin")?.contains(BRIDGE_ASSET) == true
         } catch (_: Exception) {
             false
         }
+    }
+
+    /** The IDE bridge is shipped xz-compressed (see compressAgyIdeBridge in app/build.gradle.kts). */
+    private const val BRIDGE_ASSET = "agy_ide_bridge.xz"
+
+    /** Opens assets/bin/[assetName], decompressing it on the fly when it is an .xz file. */
+    private fun openBinAsset(context: Context, assetName: String): java.io.InputStream {
+        val raw = context.assets.open("bin/$assetName")
+        return if (assetName.endsWith(".xz")) org.tukaani.xz.XZInputStream(java.io.BufferedInputStream(raw, 64 * 1024)) else raw
     }
 
     private fun extractAssetToBin(
@@ -63,7 +77,7 @@ object LocalServerManager {
         targetFileName: String = assetName
     ) {
         val targetFile = File(binDir, targetFileName)
-        context.assets.open("bin/$assetName").use { input ->
+        openBinAsset(context, assetName).use { input ->
             val tempFile = File(binDir, "$targetFileName.tmp")
             tempFile.outputStream().use { output ->
                 input.copyTo(output)
@@ -115,7 +129,7 @@ object LocalServerManager {
                 if (!binDir.exists()) {
                     binDir.mkdirs()
                 }
-                extractAssetToBin(context, binDir, "agy_ide_bridge")
+                extractAssetToBin(context, binDir, BRIDGE_ASSET, "agy_ide_bridge")
                 try {
                     extractAssetToBin(context, binDir, "backup_bootstrap")
                 } catch (e: Exception) {
@@ -179,7 +193,7 @@ object LocalServerManager {
             if (bridgeFile.exists() && bridgeFile.length() > 0) {
                 bridgeFile.copyTo(destFile, overwrite = true)
             } else {
-                context.assets.open("bin/agy_ide_bridge").use { input ->
+                openBinAsset(context, BRIDGE_ASSET).use { input ->
                     destFile.outputStream().use { output ->
                         input.copyTo(output)
                     }
@@ -226,10 +240,24 @@ object LocalServerManager {
             ""
         }
 
+        val openCodeCmd = authPrefs.getOpenCodeBinaryPathSync().trim()
+        val openCodeBinParam = if (openCodeCmd.isNotBlank() && com.example.gemini.domain.model.AgentKind.OPENCODE in com.example.gemini.data.agent.AgentPreferences.enabledSync(context)) {
+            " --opencode-bin \"$openCodeCmd\""
+        } else {
+            ""
+        }
+
+        val codexCmd = authPrefs.getCodexBinaryPathSync().trim()
+        val codexBinParam = if (codexCmd.isNotBlank() && com.example.gemini.domain.model.AgentKind.CODEX in com.example.gemini.data.agent.AgentPreferences.enabledSync(context)) {
+            " --codex-bin \"$codexCmd\""
+        } else {
+            ""
+        }
+
         // agents switched off in the app never run (no AGY hub / no Claude Code endpoints)
         val agentFlags = com.example.gemini.data.agent.AgentPreferences.bridgeFlags(context)
 
-        return "$bridgeCmd -f --token $token -p $bridgePort --hub-port $hubPort --tz-offset $tzOffset$binParam$claudeBinParam$agentFlags"
+        return "$bridgeCmd -f --token $token -p $bridgePort --hub-port $hubPort --tz-offset $tzOffset$binParam$claudeBinParam$openCodeBinParam$codexBinParam$agentFlags"
     }
 
     /**
@@ -249,6 +277,11 @@ object LocalServerManager {
      * Immediate force kill for service notification exit (closes session and finishes processes)
      */
     fun forceKillAll() {
+        if (AuthPreferences.currentRemoteMode) {
+            // Leaving the app must not stop the server: only drop the SSH connection and its forwards
+            com.example.gemini.data.remote.RemoteServerManager.disconnect()
+            return
+        }
         exitObserverJob?.cancel()
         exitObserverJob = null
         activeJob?.cancel()
@@ -275,6 +308,14 @@ object LocalServerManager {
 
     @Synchronized
     fun autoStartOnAppLaunch(context: Context) {
+        if (AuthPreferences.currentRemoteMode) {
+            // The server is another machine managed over SSH: no local bootstrap needed
+            if (hasInitialAutoStarted) return
+            if (!com.example.gemini.data.agent.AgentPreferences.hasChosenSync(context)) return
+            hasInitialAutoStarted = true
+            com.example.gemini.data.remote.RemoteServerManager.autoStart(context)
+            return
+        }
         if (hasInitialAutoStarted) {
             Log.d(
                 TAG,
@@ -300,6 +341,11 @@ object LocalServerManager {
     }
 
     fun startServer(context: Context, forceRestart: Boolean = false) {
+        if (AuthPreferences.currentRemoteMode) {
+            hasInitialAutoStarted = true
+            com.example.gemini.data.remote.RemoteServerManager.start(context, forceRestart)
+            return
+        }
         if (hasServerScript(context)) {
             hasInitialAutoStarted = true
         }
@@ -311,11 +357,17 @@ object LocalServerManager {
 
     private suspend fun startServerInternal(context: Context, forceRestart: Boolean) {
         val current = _status.value
-        val existingSession = _serverSession.value
+        var existingSession = _serverSession.value
 
         if (!forceRestart && existingSession != null && !existingSession.isExited.value && (current is LocalServerStatus.Running || current is LocalServerStatus.Starting)) {
             Log.d(TAG, "[ServerManager] Server session already running, skipping start")
             return
+        }
+
+        // a restart always starts the bridge in a new session (see retireServerSession)
+        if (forceRestart && existingSession != null) {
+            retireServerSession(existingSession)
+            existingSession = null
         }
 
         if (!LocalEnvironmentManager.isInstalled(context)) {
@@ -377,7 +429,41 @@ object LocalServerManager {
         }
     }
 
+    /**
+     * A restart starts the bridge in a new terminal session instead of typing the command into the old one. The old
+     * session can still be running the bridge while it stops (it drops the app's connection first, then stops the
+     * agents and the hub), and the Ctrl+C sent to stop it also ends zsh's `-c` line, so its `exec login` never ran:
+     * the session closed and the typed start command was lost (the server stopped and did not come back).
+     * Waits until the old bridge is gone (its session ended or its port refuses connections, 15 s at most), then
+     * closes that session.
+     */
+    private suspend fun retireServerSession(session: LocalPtySession) {
+        _status.value = LocalServerStatus.Starting
+        // its exit must not mark the new server stopped
+        exitObserverJob?.cancel()
+        exitObserverJob = null
+        val healthUrl = AuthPreferences.currentBridgeHttpUrl.trimEnd('/') + "/api/health"
+        withTimeoutOrNull(15_000L) {
+            while (!session.isExited.value && bridgeStillUp(healthUrl)) delay(250)
+        }
+        if (!session.isExited.value) session.close()
+    }
+
+    /** False once the bridge's port refuses connections; a slow answer while it stops still counts as up. */
+    private fun bridgeStillUp(healthUrl: String): Boolean = try {
+        AgyBridgeService.instance.fastClient.newCall(Request.Builder().url(healthUrl).get().build()).execute().close()
+        true
+    } catch (_: java.net.ConnectException) {
+        false
+    } catch (_: Exception) {
+        true
+    }
+
     fun stopServer() {
+        if (AuthPreferences.currentRemoteMode) {
+            com.example.gemini.data.remote.RemoteServerManager.stop()
+            return
+        }
         activeJob?.cancel()
         activeJob = managerScope.launch {
             stopServerInternal()
@@ -432,6 +518,11 @@ object LocalServerManager {
 
     /** Restarts the server and waits until it is starting again (agent selection changed). */
     suspend fun restartServerAndWait(context: Context) {
+        if (AuthPreferences.currentRemoteMode) {
+            hasInitialAutoStarted = true
+            com.example.gemini.data.remote.RemoteServerManager.restartAndWait(context)
+            return
+        }
         hasInitialAutoStarted = true
         activeJob?.cancel()
         _status.value = LocalServerStatus.Starting
@@ -445,6 +536,11 @@ object LocalServerManager {
      * selection changed): nothing of the old server may keep running.
      */
     suspend fun stopServerCompletely() {
+        if (AuthPreferences.currentRemoteMode) {
+            hasInitialAutoStarted = true
+            com.example.gemini.data.remote.RemoteServerManager.stopCompletely()
+            return
+        }
         hasInitialAutoStarted = true
         activeJob?.cancel()
         stopServerInternal()
@@ -458,6 +554,11 @@ object LocalServerManager {
     }
 
     fun restartServer(context: Context) {
+        if (AuthPreferences.currentRemoteMode) {
+            hasInitialAutoStarted = true
+            com.example.gemini.data.remote.RemoteServerManager.restart(context)
+            return
+        }
         hasInitialAutoStarted = true
         activeJob?.cancel()
         activeJob = managerScope.launch {

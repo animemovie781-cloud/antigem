@@ -26,30 +26,6 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.LocalContext
-private val DarkColorScheme = darkColorScheme(
-    primary = ClaudeTerracotta,
-    secondary = ClaudeTerracottaDark,
-    background = ClaudeDarkBg,
-    surface = ClaudeDarkBg,
-    surfaceTint = Color.Transparent,
-    onPrimary = Color.White,
-    onBackground = TextPrimaryDark,
-    onSurface = TextPrimaryDark,
-    surfaceVariant = ClaudeUserBubbleDark
-)
-
-private val LightColorScheme = lightColorScheme(
-    primary = ClaudeTerracotta,
-    secondary = ClaudeTerracottaDark,
-    background = ClaudeCream,
-    surface = ClaudeCream,
-    surfaceTint = Color.Transparent,
-    onPrimary = Color.White,
-    onBackground = TextPrimaryLight,
-    onSurface = TextPrimaryLight,
-    surfaceVariant = ClaudeUserBubbleLight
-)
-
 val LocalIsDarkTheme = staticCompositionLocalOf { false }
 
 @Composable
@@ -113,7 +89,12 @@ fun GeminiTheme(
     darkTheme: Boolean = isSystemInDarkThemeRobust(),
     content: @Composable () -> Unit
 ) {
-    val colorScheme = if (darkTheme) DarkColorScheme else LightColorScheme
+    // the light or dark theme the user picked (Settings → Themes, or theme_mcp); see ThemeManager
+    ThemeManager.setEffectiveDark(darkTheme)
+    val colorScheme = ThemeManager.schemeOf(ThemeManager.themeFor(darkTheme))
+    // the terminal emulator takes its colors from the theme too
+    val themeColors = ThemeManager.colors
+    SideEffect { ThemeTerminal.apply(themeColors) }
 
     val view = LocalView.current
     if (!view.isInEditMode) {
@@ -121,8 +102,13 @@ fun GeminiTheme(
         if (activity != null && activity !is com.example.gemini.ui.bubble.FloatingChatActivity) {
             SideEffect {
                 val window = activity.window
-                window.statusBarColor = colorScheme.background.toArgb()
+                // Transparent, not the theme colour: the app paints its own background behind the status bar
+                // (edge-to-edge), so the drawer and its scrim can extend over it. On targetSdk 28 an opaque colour
+                // is drawn on top of the app and hid the top of the drawer.
+                window.statusBarColor = android.graphics.Color.TRANSPARENT
                 window.navigationBarColor = colorScheme.background.toArgb()
+                // what shows behind the app during transitions: the theme, not the white splash layer
+                window.setBackgroundDrawable(android.graphics.drawable.ColorDrawable(colorScheme.background.toArgb()))
                 val insetsController = WindowCompat.getInsetsController(window, view)
                 insetsController.isAppearanceLightStatusBars = !darkTheme
                 insetsController.isAppearanceLightNavigationBars = !darkTheme

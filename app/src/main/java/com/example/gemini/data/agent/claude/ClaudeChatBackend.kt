@@ -1,7 +1,6 @@
 package com.example.gemini.data.agent.claude
 
 import android.app.Application
-import android.util.Base64
 import android.util.Log
 import com.example.gemini.data.agent.AgentChatBackend
 import com.example.gemini.data.agent.ChatSessionStore
@@ -158,6 +157,17 @@ class ClaudeChatBackend(
 
     private val _rateLimits = MutableStateFlow<Map<String, ClaudeUnifiedWindow>>(emptyMap())
     val rateLimits: StateFlow<Map<String, ClaudeUnifiedWindow>> = _rateLimits.asStateFlow()
+    /** The stream's windows that a newer usage fetch replaced: not shown again until the stream sends new ones. */
+    @Volatile private var supersededLimits: Map<String, ClaudeUnifiedWindow>? = null
+
+    /**
+     * A fresh plan-usage fetch is newer than the windows the last reply carried: drop those so the fetched numbers show
+     * (otherwise they stay up all day until the next message). The next rate-limit event from a reply shows again.
+     */
+    fun dropLiveRateLimits() {
+        supersededLimits = transcript.rateLimits
+        _rateLimits.value = emptyMap()
+    }
 
     private val _sessionCost = MutableStateFlow(0.0)
     val sessionCost: StateFlow<Double> = _sessionCost.asStateFlow()
@@ -206,6 +216,8 @@ class ClaudeChatBackend(
     // the chat is shown once (complete) when it arrives
     private var replayUntilSeq: Long? = null
     private var replayDeadline: Job? = null
+    // messages sent while Claude was replying, not delivered yet: chat id → (uuid → entry); kept across chat switches
+    private val queuedByChat = HashMap<String, LinkedHashMap<String, com.example.gemini.domain.model.QueuedMessage>>()
     private var loopJob: Job? = null
     private val titleRefreshes = HashMap<String, Job>()
 
@@ -254,25 +266,38 @@ class ClaudeChatBackend(
             detachLocked()
             transcript.reset(id)
             attachedId = id
+            publishQueue()
         }
+    }
+
+    /** Sets the folder of the fresh chat that was just started (nothing sent yet), without changing the active project. */
+    fun setWorkspaceOfNewChat(path: String) {
+        val conv = store.currentConversation.value ?: return
+        if (conv.agent != AgentKind.CLAUDE || _messages.value.isNotEmpty() || path.isBlank()) return
+        val uri = if (path.startsWith("file://")) path else "file://$path"
+        val updated = conv.copy(workspaceUri = uri)
+        store.currentConversation.value = updated
+        upsertLocal(updated)
     }
 
     override fun selectConversation(id: String) {
         val conv = _conversations.value.find { it.id == id }
-            ?: Conversation(id = id, title = "Claude Chat", sessionId = id, agent = AgentKind.CLAUDE)
+            ?: Conversation(id = id, title = "Claude Chat", sessionId = id, agent = AgentKind.CLAUDE, readOnly = ClaudeTranscript.isSubagentId(id))
         showConversation(conv, loading = true)
         backendScope.launch(worker) {
             detachLocked()
             attachedId = id
+            publishQueue()
             loadAndAttach(id)
         }
     }
 
     override fun sendMessage(content: String) {
         val atts = store.attachments.value
-        if ((content.isBlank() && atts.isEmpty()) || _isTurnActive.value) return
+        if (content.isBlank() && atts.isEmpty()) return
         val conv = store.currentConversation.value ?: return
         if (conv.agent != AgentKind.CLAUDE) return
+        if (ClaudeTranscript.isSubagentId(conv.id)) { _controlMessages.tryEmit("A subagent chat can only be read"); return }
         store.attachments.value = emptyList()
         sendPrompt(conv, content.trim(), atts)
     }
@@ -297,6 +322,26 @@ class ClaudeChatBackend(
                 transcript.reset(conv.id)
                 attachedId = conv.id
             }
+            if (processLive && transcript.isTurnActive) {
+                // Claude is replying: the CLI queues it (command_lifecycle "queued") and delivers it at the next tool
+                // boundary, or as the next turn. Its replay adds it to the chat once it is delivered ("started").
+                synchronized(queuedByChat) {
+                    queuedByChat.getOrPut(conv.id) { LinkedHashMap() }[uuid] = com.example.gemini.domain.model.QueuedMessage(
+                        id = uuid,
+                        text = displayText,
+                        attachmentCount = atts.size,
+                        canSendNow = true, // interrupts the current reply; the CLI then runs the queued message
+                        canDelete = false
+                    )
+                }
+                publishQueue()
+                // project checkpoint (when on): sent while Claude works, so marked mid-turn; its reply never waits for it
+                com.example.gemini.data.checkpoint.ProjectCheckpoints.beforeTurnInBackground(AgentKind.CLAUDE, conv.id, conv.workspaceUri, uuid, displayText)
+                val frame = ClaudeJson.encodeToString(ClaudeUserMessage(uuid = uuid, message = ClaudeOutgoingMessage(buildBlocks(text, atts))))
+                ensureConnected(conv.id)
+                send(frame)
+                return@launch
+            }
             transcript.addLocalUserMessage(uuid, displayText, atts)
             if (!processLive) {
                 awaitingProcess = true
@@ -307,11 +352,51 @@ class ClaudeChatBackend(
                 }
             }
             emitNow()
-            val frame = ClaudeJson.encodeToString(ClaudeUserMessage(uuid = uuid, message = ClaudeOutgoingMessage(buildBlocks(conv.id, text, atts))))
+            // project checkpoint (when on): the files right before Claude gets the message. The worker waits for it
+            // (Claude is not replying in this chat now) so nothing, such as a chat switch, runs between it and the send.
+            if (com.example.gemini.data.checkpoint.ProjectCheckpoints.mayCheckpoint(conv.workspaceUri)) {
+                kotlinx.coroutines.runBlocking(Dispatchers.IO) {
+                    com.example.gemini.data.checkpoint.ProjectCheckpoints.beforeTurn(AgentKind.CLAUDE, conv.id, conv.workspaceUri, uuid, displayText)
+                }
+            }
+            val frame = ClaudeJson.encodeToString(ClaudeUserMessage(uuid = uuid, message = ClaudeOutgoingMessage(buildBlocks(text, atts))))
             ensureConnected(conv.id)
             send(frame)
         }
     }
+
+    override fun checkpointKey(message: ChatMessage): String? =
+        message.id.takeIf { it.startsWith("user_") }?.removePrefix("user_")
+
+    private val _queuedMessages = MutableStateFlow<List<com.example.gemini.domain.model.QueuedMessage>>(emptyList())
+    /** The open chat's messages waiting for Claude to finish (shown in the queued-messages card). */
+    val queuedMessages: StateFlow<List<com.example.gemini.domain.model.QueuedMessage>> = _queuedMessages.asStateFlow()
+
+    private fun publishQueue() {
+        val id = attachedId ?: store.currentConversation.value?.id
+        _queuedMessages.value = synchronized(queuedByChat) { id?.let { queuedByChat[it]?.values?.toList() }.orEmpty() }
+    }
+
+    /** A queued message was delivered (or dropped): out of the queue. */
+    private fun dequeue(chatId: String?, uuid: String) {
+        chatId ?: return
+        val removed = synchronized(queuedByChat) { queuedByChat[chatId]?.remove(uuid) != null }
+        if (removed) publishQueue()
+    }
+
+    /** The process is gone: the open chat's queued messages were never delivered. */
+    private fun dropQueued(reason: String) {
+        val dropped = synchronized(queuedByChat) { attachedId?.let { queuedByChat.remove(it) } }
+        if (dropped.isNullOrEmpty()) return
+        publishQueue()
+        transcript.addError(
+            if (dropped.size == 1) "Queued message not sent" else "${dropped.size} queued messages not sent",
+            reason + "\n\n" + dropped.values.joinToString("\n") { "• " + it.text.take(120) }
+        )
+    }
+
+    /** "Send now": interrupts the current reply; the CLI then runs the queued messages. */
+    fun sendQueuedNow(@Suppress("UNUSED_PARAMETER") id: String) = stopStreaming()
 
     override fun stopStreaming() {
         backendScope.launch(worker) {
@@ -775,9 +860,13 @@ class ClaudeChatBackend(
         }
     }
 
-    /** Loads a Claude conversation's messages without opening it (sidebar export / share). */
+    /**
+     * Loads a Claude conversation's messages without opening it (sidebar export / share, Jarvis reading a chat). Asks
+     * for the whole transcript: a chat whose process is still running (it stays up after a reply) otherwise came back
+     * without the part written since that process started — for a chat started in it, empty.
+     */
     suspend fun loadMessages(conversationId: String): List<ChatMessage> {
-        val h = client.history(conversationId).getOrNull() ?: return emptyList()
+        val h = client.history(conversationId, full = true).getOrNull() ?: return emptyList()
         val t = ClaudeTranscript().apply { reset(conversationId) }
         h.entries.forEach { t.applyHistory(it) }
         t.finishHistory()
@@ -790,6 +879,26 @@ class ClaudeChatBackend(
         store.currentConversation.value?.let { if (it.id == id) store.currentConversation.value = it.copy(title = clean) }
         backendScope.launch {
             client.rename(id, clean).onFailure { Log.w(TAG, "rename failed: ${it.message}") }
+            refreshSessions()
+        }
+    }
+
+    /** Archives / unarchives a chat on the bridge (a chat without a transcript yet cannot be archived). */
+    fun setArchived(id: String, archived: Boolean) {
+        val before = _conversations.value.find { it.id == id }?.archived ?: return
+        if (before == archived) return
+        _conversations.value = _conversations.value.map { if (it.id == id) it.copy(archived = archived) else it }
+        store.currentConversation.value?.let { if (it.id == id) store.currentConversation.value = it.copy(archived = archived) }
+        backendScope.launch {
+            client.archive(id, archived)
+                .mapCatching { if (!it.success) error(it.error ?: "the bridge refused") }
+                .onFailure { e ->
+                    Log.w(TAG, "archive $id failed: ${e.message}")
+                    _conversations.value = _conversations.value.map { if (it.id == id) it.copy(archived = before) else it }
+                    com.example.gemini.ui.components.AppToastHelper.showToast(
+                        "Could not ${if (archived) "archive" else "unarchive"}: ${e.message}", com.example.gemini.ui.components.ChatToastType.ERROR
+                    )
+                }
             refreshSessions()
         }
     }
@@ -822,13 +931,31 @@ class ClaudeChatBackend(
 
     // ------------------------------------------------------------------ models / sessions / info
 
+    /** The folder whose skills and commands the "/" menu shows: the open Claude chat's project, else the active project. */
+    private fun slashCwd(): String? =
+        store.currentConversation.value?.takeIf { it.agent == AgentKind.CLAUDE }?.workspaceUri?.removePrefix("file://")?.takeIf { it.startsWith("/") }
+            ?: defaultWorkspaceUri().removePrefix("file://").takeIf { it.startsWith("/") }
+
+    /** The folder the commands on show were read in; the latest request (an older answer arriving late is dropped). */
+    @Volatile private var infoCwd: String? = null
+    private val infoRequests = java.util.concurrent.atomic.AtomicInteger()
+
+    /** The "/" menu follows the open chat's project: reads its commands and skills when the project is another one. */
+    fun refreshInfoForChat() {
+        if (slashCwd() != infoCwd) refreshInfo(force = false)
+    }
+
     fun refreshInfo(force: Boolean = true) {
+        val cwd = slashCwd()
+        val request = infoRequests.incrementAndGet()
         backendScope.launch {
             _isRefreshingModels.value = true
-            client.info(refresh = force)
+            client.info(refresh = force, cwd = cwd)
                 .onSuccess { resp ->
                     val info = resp.info
+                    if (request != infoRequests.get()) return@onSuccess
                     if (resp.success && info != null) {
+                        infoCwd = cwd
                         applyInfo(info)
                         prefs.saveInfo(info)
                         _modelsError.value = null
@@ -1040,6 +1167,40 @@ class ClaudeChatBackend(
 
     private fun effortName(level: String) = if (level.equals("xhigh", true)) "extra high" else level.lowercase()
 
+    /** Chats already asked for a title in this run of the app. */
+    private val titleAsked = HashSet<String>()
+
+    /**
+     * Claude Code names a chat only when its client asks (the VS Code extension does; a chat run through the bridge never
+     * got one, so it kept its first message as the title). After the first reply of a new chat, ask once: the title is
+     * saved in the chat's transcript, where the bridge's chat list reads it.
+     */
+    private fun requestTitleOnce() {
+        val id = attachedId ?: return
+        val prompts = _messages.value.filter { it.role == com.example.gemini.domain.model.MessageRole.USER }
+        if (prompts.size != 1 || !titleAsked.add(id)) return
+        val first = prompts.first()
+        val typed = com.example.gemini.data.remote.PromptExpansion.cleanTitle(first.content).trim()
+        val files = first.attachments.map { it.name }.filter { it.isNotBlank() }
+        val description = listOfNotNull(
+            typed.takeIf { it.isNotBlank() },
+            files.takeIf { it.isNotEmpty() }?.let { "Attached files: " + it.joinToString(", ") }
+        ).joinToString("\n").take(2_000)
+        if (description.isBlank()) return
+        backendScope.launch(worker) {
+            val reply = request(ClaudeControlRequestBody(subtype = "generate_session_title", description = description, persist = true), 60_000)
+            val title = reply?.response?.get("title")?.jsonPrimitive?.contentOrNull
+                ?.let { com.example.gemini.data.remote.PromptExpansion.cleanTitle(it).trim() }
+            if (title.isNullOrBlank()) {
+                Log.w(TAG, "no title for $id: ${reply?.error ?: "no reply"}")
+                return@launch
+            }
+            _conversations.value = _conversations.value.map { if (it.id == id) it.copy(title = title) else it }
+            synchronized(localConversations) { localConversations[id]?.let { localConversations[id] = it.copy(title = title) } }
+            store.currentConversation.value?.let { if (it.id == id) store.currentConversation.value = it.copy(title = title) }
+        }
+    }
+
     /** The CLI writes a chat's AI title shortly after the first reply: look again a few times. */
     private fun scheduleTitleRefresh() {
         val id = attachedId ?: return
@@ -1057,13 +1218,20 @@ class ClaudeChatBackend(
             val fromBridge = resp.sessions.map { s ->
                 Conversation(
                     id = s.id,
-                    title = s.title.ifBlank { "Claude Chat" },
+                    // an older bridge makes titles from the raw first prompt, hidden blocks included
+                    title = com.example.gemini.data.remote.PromptExpansion.cleanTitle(s.title).ifBlank { "Claude Chat" },
                     sessionId = s.id,
                     createdAt = s.created_at,
                     updatedAt = s.updated_at,
                     isRunning = s.busy,
                     workspaceUri = if (s.cwd.isNotBlank()) "file://${s.cwd}" else "",
-                    agent = AgentKind.CLAUDE
+                    agent = AgentKind.CLAUDE,
+                    archived = s.archived,
+                    // a subagent nests under the chat (or subagent) that started it and can only be read
+                    parentConversationId = s.parent_id.takeIf { s.subagent && it.isNotBlank() },
+                    subagentRole = if (s.subagent) s.title.ifBlank { s.agent_type } else null,
+                    subagentTypeName = s.agent_type.takeIf { s.subagent && it.isNotBlank() },
+                    readOnly = s.subagent
                 )
             }
             val ids = fromBridge.map { it.id }.toSet()
@@ -1122,6 +1290,11 @@ class ClaudeChatBackend(
         _isLoadingConversation.value = true
         val res = client.history(id)
         if (attachedId != id) return
+        if (ClaudeTranscript.isSubagentId(id)) {
+            res.onSuccess { h -> showSubagent(id, h) }
+                .onFailure { _isLoadingConversation.value = false; _conversationError.value = "Cannot load the subagent: ${it.message}" }
+            return
+        }
         res.onSuccess { h ->
             transcript.reset(id)
             h.entries.forEach { transcript.applyHistory(it) }
@@ -1161,6 +1334,27 @@ class ClaudeChatBackend(
             }
             _isLoadingConversation.value = false
             _conversationError.value = "Cannot load Claude chat: ${it.message}"
+        }
+    }
+
+    /**
+     * A subagent's transcript, read-only: no process and no live connection (Claude cannot resume a subagent). While it
+     * is running its transcript is read again every few seconds.
+     */
+    private fun showSubagent(id: String, h: ClaudeHistoryResponse) {
+        transcript.reset(id)
+        h.entries.forEach { transcript.applyHistory(it) }
+        transcript.finishHistory()
+        processLive = false
+        emitNow()
+        _isLoadingConversation.value = false
+        if (_conversations.value.find { it.id == id }?.isRunning != true) return
+        backendScope.launch(worker) {
+            delay(4_000)
+            if (attachedId != id) return@launch
+            refreshSessions()
+            val fresh = client.history(id).getOrNull() ?: return@launch
+            if (attachedId == id) showSubagent(id, fresh)
         }
     }
 
@@ -1236,6 +1430,14 @@ class ClaudeChatBackend(
                 val isReply = data?.get("type")?.jsonPrimitive?.contentOrNull == "control_response"
                 if (isReply) deliverReply(data!!)
                 val type = if (data != null && !isReply) transcript.applyLive(data) else ""
+                // a queued message was delivered (its replay, or command_lifecycle started / completed / cancelled)
+                when (type) {
+                    "command_lifecycle" -> {
+                        val state = data?.get("state")?.jsonPrimitive?.contentOrNull
+                        if (state != "queued") data?.get("command_uuid")?.jsonPrimitive?.contentOrNull?.let { dequeue(attachedId, it) }
+                    }
+                    "user" -> data?.get("uuid")?.jsonPrimitive?.contentOrNull?.let { dequeue(attachedId, it) }
+                }
                 val replayTarget = replayUntilSeq
                 if (replayTarget != null) {
                     // old output being replayed while the chat opens: no side effects, show it once at the end.
@@ -1259,6 +1461,7 @@ class ClaudeChatBackend(
                             restartOn(it)
                         }
                         endCompactingNotice()
+                        requestTitleOnce()
                         scheduleTitleRefresh()
                         onTurnFinished()
                         refreshContextUsage()
@@ -1266,7 +1469,7 @@ class ClaudeChatBackend(
                     "system" -> when (data["subtype"]?.jsonPrimitive?.contentOrNull) {
                         "api_retry" -> showRetryNotice(data)
                         "session_title_changed" -> {
-                            val title = data["title"]?.jsonPrimitive?.contentOrNull
+                            val title = data["title"]?.jsonPrimitive?.contentOrNull?.let { com.example.gemini.data.remote.PromptExpansion.cleanTitle(it) }
                             val cur = store.currentConversation.value
                             if (!title.isNullOrBlank() && cur != null && cur.id == attachedId) {
                                 store.currentConversation.value = cur.copy(title = title)
@@ -1287,7 +1490,13 @@ class ClaudeChatBackend(
                                 _startupStatus.value = "Compacting the conversation…"
                             } else endCompactingNotice()
                         }
-                        "compact_boundary" -> endCompactingNotice()
+                        "compact_boundary" -> {
+                            endCompactingNotice()
+                            // the chat's first message (with the app's global context) was summarized away: resend it next time
+                            com.example.gemini.data.context.GlobalContext.forget(attachedId ?: store.currentConversation.value?.id)
+                            // and the Agent memory text with it
+                            com.example.gemini.data.memory.AgentMemory.forget(attachedId ?: store.currentConversation.value?.id)
+                        }
                     }
                 }
                 if (type == "stream_event") scheduleEmit() else emitNow()
@@ -1322,6 +1531,7 @@ class ClaudeChatBackend(
                         clearStartupNotice()
                         if (replayUntilSeq != null) finishReplay()
                         failReplies("Claude process exited")
+                        dropQueued("Claude Code stopped before it was delivered.")
                         val err = frame.error.orEmpty()
                         if (transcript.isTurnActive || (frame.exit_code ?: 0) != 0) {
                             if ((frame.exit_code ?: 0) != 0) {
@@ -1339,6 +1549,7 @@ class ClaudeChatBackend(
                 clearStartupNotice()
                 if (replayUntilSeq != null) finishReplay()
                 failReplies(err)
+                dropQueued(err)
                 transcript.addError(
                     if (err.contains("not found", ignoreCase = true)) "Claude Code is not installed" else "Claude Code unavailable",
                     if (err.contains("not found", ignoreCase = true)) "$err\n\nInstall it from Settings → Claude Code → Account & CLI." else err
@@ -1461,7 +1672,8 @@ class ClaudeChatBackend(
         _isStreaming.value = active && !transcript.hasPending()
         _pendingPermissions.value = transcript.pendingList().filter { it.toolName != "AskUserQuestion" }
         _cacheInfo.value = transcript.cacheInfo
-        if (transcript.rateLimits.isNotEmpty()) _rateLimits.value = transcript.rateLimits
+        // identity check: each rate-limit event builds a new map, so only the dropped one stays hidden
+        if (transcript.rateLimits.isNotEmpty() && transcript.rateLimits !== supersededLimits) _rateLimits.value = transcript.rateLimits
         if (transcript.sessionCostUsd > 0) _sessionCost.value = transcript.sessionCostUsd
         _needsLogin.value = transcript.needsLogin
         transcript.sessionModel?.let { _activeModel.value = it }
@@ -1480,16 +1692,16 @@ class ClaudeChatBackend(
     }
 
     /**
-     * The prompt's content blocks. Images small enough go inline (Claude sees them directly); every other file (and
-     * bigger images) is saved on the bridge for this chat and listed by path, so Claude reads it with its tools and
-     * the chat can show it again later. If saving fails, PDFs and text files still go inline.
+     * The prompt's content blocks. Images (already shrunk by the app) go inline, so Claude sees them directly. Other
+     * files never come here as data: the message's text lists them by path (see AttachedFiles) and Claude opens them
+     * in place with its tools.
      */
-    private suspend fun buildBlocks(sessionId: String, text: String, atts: List<ChatAttachment>): List<ClaudeContentBlock> {
+    private fun buildBlocks(text: String, atts: List<ChatAttachment>): List<ClaudeContentBlock> {
         val blocks = mutableListOf<ClaudeContentBlock>()
         val notes = mutableListOf<String>()
-        val saved = mutableListOf<ClaudeAttachments.SavedFile>()
         for (a in atts) {
             val b64 = a.base64
+            if (a.reference && b64.isNullOrBlank()) continue
             val mime = a.mimeType?.lowercase().orEmpty()
             if (b64.isNullOrBlank()) {
                 notes.add("[Attachment ${a.name} could not be read]")
@@ -1499,36 +1711,13 @@ class ClaudeChatBackend(
                 blocks.add(ClaudeContentBlock(type = "image", source = ClaudeBlockSource("base64", mime, b64)))
                 continue
             }
-            val result = client.saveAttachment(sessionId, a.name, mime.ifBlank { "application/octet-stream" }, b64).getOrNull()
-            val path = result?.path
-            if (result?.success == true && path != null) {
-                saved.add(ClaudeAttachments.SavedFile(path, result.mime_type ?: mime, result.size))
-                continue
-            }
-            Log.w(TAG, "attachment ${a.name} not saved: ${result?.error}")
-            when {
-                mime in IMAGE_TYPES -> blocks.add(ClaudeContentBlock(type = "image", source = ClaudeBlockSource("base64", mime, b64)))
-                mime == "application/pdf" -> blocks.add(ClaudeContentBlock(type = "document", title = a.name, source = ClaudeBlockSource("base64", mime, b64)))
-                isTextLike(mime, a.name) -> {
-                    val decoded = runCatching { String(Base64.decode(b64, Base64.DEFAULT), Charsets.UTF_8) }.getOrNull()
-                    if (decoded != null) {
-                        blocks.add(ClaudeContentBlock(type = "document", title = a.name, source = ClaudeBlockSource("text", "text/plain", decoded)))
-                    } else notes.add("[Attachment ${a.name} could not be decoded]")
-                }
-                else -> notes.add("[Attachment ${a.name} could not be saved for Claude: ${result?.error ?: "the bridge did not answer"}]")
-            }
+            notes.add("[Attachment ${a.name} could not be sent]")
         }
-        val fullText = (notes + listOf(text) + listOfNotNull(saved.takeIf { it.isNotEmpty() }?.let { ClaudeAttachments.block(it) }))
+        val fullText = (notes + listOf(text))
             .filter { it.isNotBlank() }
             .joinToString("\n\n")
         if (fullText.isNotBlank() || blocks.isEmpty()) blocks.add(ClaudeContentBlock(type = "text", text = fullText.ifBlank { " " }))
         return blocks
-    }
-
-    private fun isTextLike(mime: String, name: String): Boolean {
-        if (mime.startsWith("text/") || mime in TEXT_MIME_TYPES) return true
-        val ext = name.substringAfterLast('.', "").lowercase()
-        return ext in TEXT_EXTENSIONS
     }
 
     companion object {
@@ -1541,17 +1730,8 @@ class ClaudeChatBackend(
         fun rawModel(modelId: String): String = if (modelId.startsWith("@")) modelId.substringAfter('/') else modelId
 
         private val IMAGE_TYPES = setOf("image/jpeg", "image/png", "image/gif", "image/webp")
-        /** Larger images are saved as files (the API takes inline images up to about 5 MB). */
+        /** The API takes inline images up to about 5 MB of base64; the app's shrunk images stay well below. */
         private const val INLINE_IMAGE_BYTES = 3_500_000L
-        private val TEXT_MIME_TYPES = setOf(
-            "application/json", "application/xml", "application/javascript", "application/x-sh",
-            "application/x-yaml", "application/toml", "application/sql"
-        )
-        private val TEXT_EXTENSIONS = setOf(
-            "txt", "md", "json", "xml", "yaml", "yml", "toml", "csv", "log", "kt", "kts", "java", "py", "js", "ts",
-            "tsx", "jsx", "go", "rs", "c", "h", "cpp", "hpp", "cs", "swift", "rb", "php", "sh", "bash", "zsh",
-            "html", "css", "scss", "sql", "gradle", "properties", "ini", "conf", "env", "dart", "lua", "proto"
-        )
 
         /** The start-up notice appears only when Claude Code takes longer than this to answer a sent message. */
         private const val STARTUP_NOTICE_DELAY_MS = 4_000L

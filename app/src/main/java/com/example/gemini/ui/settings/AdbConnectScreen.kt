@@ -1,5 +1,6 @@
 package com.example.gemini.ui.settings
 
+import com.example.gemini.ui.components.bouncyVerticalScroll
 import android.content.Intent
 import android.os.Build
 import android.provider.Settings
@@ -34,7 +35,7 @@ import com.example.gemini.data.adb.AdbConnectManager.Pairing
 import com.example.gemini.theme.QuotaGreen
 import kotlinx.coroutines.delay
 
-internal val Amber = Color(0xFFF59E0B)
+internal val Amber: androidx.compose.ui.graphics.Color get() = com.example.gemini.theme.AppColors.warning
 
 @Composable
 fun AdbConnectScreen(cardBg: Color, cardBorder: BorderStroke) {
@@ -63,7 +64,7 @@ fun AdbConnectScreen(cardBg: Color, cardBorder: BorderStroke) {
     val connected = state.connectedDevice
 
     Column(
-        Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp),
+        Modifier.fillMaxSize().bouncyVerticalScroll(rememberScrollState()).padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
         StatusCard(state, cardBg, cardBorder)
@@ -187,6 +188,11 @@ fun AdbConnectScreen(cardBg: Color, cardBorder: BorderStroke) {
                     enabled = installed && state.busy == null,
                     onClick = { AdbConnectManager.setHost(host); AdbConnectManager.connect(port.toIntOrNull()) }
                 ) { Text("Connect") }
+                if (state.busy != null) {
+                    OutlinedButton(onClick = AdbConnectManager::cancelConnect) { Text("Cancel") }
+                } else if (connected != null) {
+                    OutlinedButton(onClick = AdbConnectManager::disconnectAll) { Text("Disconnect") }
+                }
                 if (state.busy != null) {
                     CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
                     Text(state.busy!!, fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f), modifier = Modifier.weight(1f))
@@ -376,18 +382,18 @@ internal fun Hint(text: String) =
     Text(text, fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.65f))
 
 @Composable
-private fun Mono(text: String) = Surface(shape = RoundedCornerShape(8.dp), color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.05f)) {
+internal fun Mono(text: String) = Surface(shape = RoundedCornerShape(8.dp), color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.05f)) {
     Text(text, fontFamily = FontFamily.Monospace, fontSize = 12.sp, modifier = Modifier.fillMaxWidth().padding(10.dp))
 }
 
 @Composable
-private fun LogBox(lines: List<String>) {
+internal fun LogBox(lines: List<String>) {
     val scroll = rememberScrollState()
     LaunchedEffect(lines.size) { scroll.animateScrollTo(scroll.maxValue) }
     Box(
         Modifier.fillMaxWidth().heightIn(max = 180.dp).clip(RoundedCornerShape(8.dp))
-            .background(Color(0xFF111418)).verticalScroll(scroll).padding(10.dp)
+            .background(com.example.gemini.theme.AppColors.terminalBg).verticalScroll(scroll).padding(10.dp)
     ) {
-        Text(lines.joinToString("\n"), fontFamily = FontFamily.Monospace, fontSize = 10.5.sp, color = Color(0xFFD1D5DB), lineHeight = 14.sp)
+        Text(lines.joinToString("\n"), fontFamily = FontFamily.Monospace, fontSize = 10.5.sp, color = com.example.gemini.theme.AppColors.editorText, lineHeight = 14.sp)
     }
 }

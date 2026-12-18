@@ -1,5 +1,6 @@
 package com.example.gemini.ui.claude
 
+import com.example.gemini.ui.components.bouncyVerticalScroll
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
@@ -26,11 +27,14 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.BugReport
 import androidx.compose.material.icons.outlined.Palette
 import androidx.compose.material.icons.outlined.EditNote
+import androidx.compose.material.icons.outlined.RecordVoiceOver
 import androidx.compose.material.icons.outlined.PhoneAndroid
 import androidx.compose.material.icons.outlined.Terminal
 import androidx.compose.material.icons.outlined.Language
+import androidx.compose.material.icons.outlined.Apps
 import androidx.compose.material.icons.outlined.DeveloperMode
 import androidx.compose.material.icons.outlined.Add
 import androidx.compose.foundation.layout.fillMaxHeight
@@ -43,6 +47,9 @@ import androidx.compose.material.icons.outlined.Delete
 import androidx.compose.material.icons.outlined.Description
 import androidx.compose.material.icons.outlined.Extension
 import androidx.compose.material.icons.outlined.Hub
+import androidx.compose.material.icons.outlined.ExpandLess
+import androidx.compose.material.icons.outlined.ExpandMore
+import androidx.compose.material.icons.outlined.Psychology
 import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.Security
 import androidx.compose.material.icons.outlined.Tune
@@ -111,6 +118,7 @@ enum class ClaudeSettingsPage(val title: String, val subtitle: String) {
     PERMISSIONS("Permission rules", "What Claude may do without asking"),
     MCP("MCP servers", "Tools Claude can call"),
     PLUGINS("Plugins", "Installed plugins, catalog and marketplaces"),
+    SKILLS("Skills", "Add skills from GitHub, update or remove them"),
     MEMORY("Memory", "Instructions (CLAUDE.md) and the notes Claude saved"),
     ADVANCED("Advanced", "Edit ~/.claude/settings.json directly")
 }
@@ -125,9 +133,9 @@ class ClaudeSettingsDeps(
 
 private val prettyJson = Json { prettyPrint = true }
 
-/** Claude Code cards for the main settings menu (each opens one page). */
+/** Claude Code's own settings page: a list of rows, each opening one page (Settings → Claude Code). */
 @Composable
-fun ClaudeSettingsGroup(deps: ClaudeSettingsDeps, onOpen: (ClaudeSettingsPage) -> Unit) {
+fun ClaudeSettingsGroup(deps: ClaudeSettingsDeps, cardBg: Color, onOpen: (ClaudeSettingsPage) -> Unit) {
     val status by deps.account.status.collectAsState()
     val settings by deps.config.settings.collectAsState()
     val mcp by deps.config.mcpServers.collectAsState()
@@ -143,32 +151,37 @@ fun ClaudeSettingsGroup(deps: ClaudeSettingsDeps, onOpen: (ClaudeSettingsPage) -
         else -> state.label
     }
     val accountColor = state.dotColor
-    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        ClaudeNavCard(
-            Icons.Outlined.AccountCircle,
-            ClaudeSettingsPage.ACCOUNT.title,
-            listOfNotNull(auth?.email, status?.version).joinToString(" · ").ifBlank { ClaudeSettingsPage.ACCOUNT.subtitle },
-            badge = accountBadge,
-            badgeColor = accountColor
-        ) { onOpen(ClaudeSettingsPage.ACCOUNT) }
-        ClaudeNavCard(Icons.Outlined.Tune, ClaudeSettingsPage.DEFAULTS.title, ClaudeSettingsPage.DEFAULTS.subtitle) { onOpen(ClaudeSettingsPage.DEFAULTS) }
-        val providers by deps.backend.providers.collectAsState()
-        ClaudeNavCard(Icons.Outlined.Cloud, ClaudeSettingsPage.PROVIDERS.title, ClaudeSettingsPage.PROVIDERS.subtitle,
-            badge = providers.size.takeIf { it > 0 }?.let { "$it added" }) { onOpen(ClaudeSettingsPage.PROVIDERS) }
-        val allowCount = settings?.let { deps.config.rules("allow").size } ?: 0
-        ClaudeNavCard(Icons.Outlined.Security, ClaudeSettingsPage.PERMISSIONS.title, ClaudeSettingsPage.PERMISSIONS.subtitle,
-            badge = allowCount.takeIf { it > 0 }?.let { "$it allowed" }) { onOpen(ClaudeSettingsPage.PERMISSIONS) }
-        ClaudeNavCard(Icons.Outlined.Hub, ClaudeSettingsPage.MCP.title, ClaudeSettingsPage.MCP.subtitle,
-            badge = mcp.size.takeIf { it > 0 }?.let { "$it servers" }) { onOpen(ClaudeSettingsPage.MCP) }
-        ClaudeNavCard(Icons.Outlined.Extension, ClaudeSettingsPage.PLUGINS.title, ClaudeSettingsPage.PLUGINS.subtitle) { onOpen(ClaudeSettingsPage.PLUGINS) }
-        ClaudeNavCard(Icons.Outlined.Description, ClaudeSettingsPage.MEMORY.title, ClaudeSettingsPage.MEMORY.subtitle) { onOpen(ClaudeSettingsPage.MEMORY) }
-        ClaudeNavCard(Icons.Outlined.Code, ClaudeSettingsPage.ADVANCED.title, ClaudeSettingsPage.ADVANCED.subtitle) { onOpen(ClaudeSettingsPage.ADVANCED) }
-    }
+    val providers by deps.backend.providers.collectAsState()
+    val allowCount = settings?.let { deps.config.rules("allow").size } ?: 0
+    fun row(page: ClaudeSettingsPage, icon: androidx.compose.ui.graphics.vector.ImageVector, value: String? = null, valueColor: Color? = null) =
+        com.example.gemini.ui.settings.SettingsRowItem(icon, ClaudeAccent, page.title, value, valueColor) { onOpen(page) }
+    com.example.gemini.ui.settings.SettingsRowList(
+        cardBg = cardBg,
+        groups = listOf(
+            listOf(row(ClaudeSettingsPage.ACCOUNT, Icons.Outlined.AccountCircle, accountBadge, accountColor)),
+            listOf(
+                row(ClaudeSettingsPage.DEFAULTS, Icons.Outlined.Tune),
+                row(ClaudeSettingsPage.PROVIDERS, Icons.Outlined.Cloud, providers.size.takeIf { it > 0 }?.let { "$it added" }),
+                row(ClaudeSettingsPage.PERMISSIONS, Icons.Outlined.Security, allowCount.takeIf { it > 0 }?.let { "$it allowed" }),
+                row(ClaudeSettingsPage.MCP, Icons.Outlined.Hub, mcp.size.takeIf { it > 0 }?.let { "$it servers" }),
+                row(ClaudeSettingsPage.PLUGINS, Icons.Outlined.Extension),
+                row(ClaudeSettingsPage.SKILLS, Icons.Outlined.Psychology),
+                row(ClaudeSettingsPage.MEMORY, Icons.Outlined.Description)
+            ),
+            listOf(row(ClaudeSettingsPage.ADVANCED, Icons.Outlined.Code))
+        )
+    )
 }
 
 /** One Claude settings page (the settings top bar shows its title); [onBack] returns to the main settings menu. */
 @Composable
-fun ClaudeSettingsScreen(deps: ClaudeSettingsDeps, page: ClaudeSettingsPage, onBack: () -> Unit) {
+fun ClaudeSettingsScreen(
+    deps: ClaudeSettingsDeps,
+    page: ClaudeSettingsPage,
+    onOpenRea: () -> Unit = {},
+    onOpenReaGroups: () -> Unit = {},
+    onBack: () -> Unit
+) {
     val context = LocalContext.current
     BackHandler { onBack() }
     LaunchedEffect(Unit) {
@@ -183,7 +196,7 @@ fun ClaudeSettingsScreen(deps: ClaudeSettingsDeps, page: ClaudeSettingsPage, onB
         return
     }
     Column(
-        Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp),
+        Modifier.fillMaxSize().bouncyVerticalScroll(rememberScrollState()).padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
         when (page) {
@@ -191,8 +204,9 @@ fun ClaudeSettingsScreen(deps: ClaudeSettingsDeps, page: ClaudeSettingsPage, onB
             ClaudeSettingsPage.DEFAULTS -> DefaultsPage(deps)
             ClaudeSettingsPage.PROVIDERS -> ProvidersPage(deps)
             ClaudeSettingsPage.PERMISSIONS -> PermissionsPage(deps)
-            ClaudeSettingsPage.MCP -> McpPage(deps)
+            ClaudeSettingsPage.MCP -> McpPage(deps, onOpenRea, onOpenReaGroups)
             ClaudeSettingsPage.PLUGINS -> Unit
+            ClaudeSettingsPage.SKILLS -> com.example.gemini.ui.settings.AgentSkillsPanel(com.example.gemini.domain.model.AgentKind.CLAUDE, ClaudeAccent)
             ClaudeSettingsPage.MEMORY -> MemoryPage(deps)
             ClaudeSettingsPage.ADVANCED -> AdvancedPage(deps)
         }
@@ -329,13 +343,10 @@ private fun AccountPage(deps: ClaudeSettingsDeps) {
                 rl.five_hour?.let { UsageBar("5-hour limit", (it.utilization ?: 0.0) / 100.0, formatReset(it.resets_at)) }
                 Spacer(Modifier.height(8.dp))
                 rl.seven_day?.let { UsageBar("Weekly limit (all models)", (it.utilization ?: 0.0) / 100.0, formatReset(it.resets_at)) }
-                rl.seven_day_opus?.let {
+                // a model's own weekly share (Fable on Max), on top of the all-models limit
+                com.example.gemini.data.agent.claude.ClaudeQuotaGroups.scopedLimits(rl).forEach {
                     Spacer(Modifier.height(8.dp))
-                    UsageBar("Weekly limit (Opus)", (it.utilization ?: 0.0) / 100.0, formatReset(it.resets_at))
-                }
-                rl.seven_day_sonnet?.let {
-                    Spacer(Modifier.height(8.dp))
-                    UsageBar("Weekly limit (Sonnet)", (it.utilization ?: 0.0) / 100.0, formatReset(it.resets_at))
+                    UsageBar("Weekly limit (${it.name})", it.used, formatReset(it.resetsAt))
                 }
             }
         }
@@ -518,7 +529,7 @@ private fun PermissionsPage(deps: ClaudeSettingsDeps) {
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun McpPage(deps: ClaudeSettingsDeps) {
+private fun McpPage(deps: ClaudeSettingsDeps, onOpenRea: () -> Unit, onOpenReaGroups: () -> Unit) {
     val servers by deps.config.mcpServers.collectAsState()
     val loading by deps.config.mcpLoading.collectAsState()
     val ops by deps.config.mcpOps.collectAsState()
@@ -550,14 +561,38 @@ private fun McpPage(deps: ClaudeSettingsDeps) {
         ClaudeMcpAddRequest(name = name, transport = "http", url = "http://127.0.0.1:${bridge.DEFAULT_PORT}$path", headers = deviceHeaders)
     val presets = listOf(
         ClaudeMcpPreset("Plugin Developer", "Build & test AntiGem plugins", Icons.Outlined.DeveloperMode, GeminiPurple, local(bridge.DEVELOPER_MCP_NAME, "/extension_developer")),
+        ClaudeMcpPreset("Mini App Developer", "Build, test & sign mini apps", Icons.Outlined.Apps, GeminiBlue, local(bridge.MINI_APP_DEVELOPER_MCP_NAME, "/mini_app_developer")),
         ClaudeMcpPreset("Browser", "Control the in-app browser", Icons.Outlined.Language, GeminiBlue, local("browser_mcp", "/browser")),
         ClaudeMcpPreset("Terminal", "Run commands in the terminal", Icons.Outlined.Terminal, QuotaGreen, local("terminal_mcp", "/terminal")),
-        ClaudeMcpPreset("Android", "Tap, type & read this phone", Icons.Outlined.PhoneAndroid, Color(0xFF14B8A6), local(bridge.ANDROID_AUTOMATION_MCP_NAME, "/android")),
-        ClaudeMcpPreset("Notes & To-dos", "Read & edit your notes", Icons.Outlined.EditNote, Color(0xFFF59E0B), local(bridge.NOTES_MCP_NAME, "/notes")),
-        ClaudeMcpPreset("Stitch", "Google Stitch UI design · API key", Icons.Outlined.Palette, Color(0xFFEC4899),
+        ClaudeMcpPreset("Android", "Tap, type & read this phone", Icons.Outlined.PhoneAndroid, com.example.gemini.theme.AppColors.accentTeal, local(bridge.ANDROID_AUTOMATION_MCP_NAME, "/android")),
+        ClaudeMcpPreset("Notes & To-dos", "Read & edit your notes", Icons.Outlined.EditNote, com.example.gemini.theme.AppColors.warning, local(bridge.NOTES_MCP_NAME, "/notes")),
+        ClaudeMcpPreset("Jarvis", "Voice control of this app", Icons.Outlined.RecordVoiceOver, com.example.gemini.theme.AppColors.accentTeal, local(bridge.JARVIS_MCP_NAME, "/jarvis")),
+        ClaudeMcpPreset("Theme", "Create & switch app themes", Icons.Outlined.Palette, com.example.gemini.theme.AppColors.accentAlt, local(bridge.THEME_MCP_NAME, "/theme")),
+        ClaudeMcpPreset("Stitch", "Google Stitch UI design · API key", Icons.Outlined.Palette, com.example.gemini.theme.AppColors.accentPink,
             ClaudeMcpAddRequest(name = "stitch", transport = "http", url = "https://stitch.googleapis.com/mcp", headers = mapOf("X-Goog-Api-Key" to "")))
     )
     var chooseWebViewExtension by remember { mutableStateOf(false) }
+    var showReaDialog by remember { mutableStateOf(false) }
+    // REA servers: stdio servers running the rea-mcp launcher (name → env)
+    val reaServers = servers.mapNotNull { srv ->
+        val config = srv.config ?: return@mapNotNull null
+        val command = (config["command"] as? JsonPrimitive)?.content
+        if (!com.example.gemini.data.rea.ReaManager.isReaCommand(command)) return@mapNotNull null
+        srv.name to (config["env"] as? JsonObject)?.mapValues { (it.value as? JsonPrimitive)?.content.orEmpty() }.orEmpty()
+    }.toMap()
+    if (showReaDialog) com.example.gemini.ui.settings.ReaServerDialog(
+        agent = "Claude Code",
+        existing = reaServers,
+        takenNames = servers.map { it.name }.toSet(),
+        canReplace = false,
+        onDismiss = { showReaDialog = false },
+        onSave = { name, env ->
+            deps.config.addMcp(ClaudeMcpAddRequest(name = name, transport = "stdio", command = com.example.gemini.data.rea.ReaManager.LAUNCHER, env = env), cwd)
+            showReaDialog = false
+        },
+        onOpenRea = { showReaDialog = false; onOpenRea() },
+        onOpenGroups = { showReaDialog = false; onOpenReaGroups() }
+    )
     val extensionManager = remember { com.example.gemini.ui.browser.BrowserExtensionManager.instance }
     if (chooseWebViewExtension) com.example.gemini.ui.settings.WebViewExtensionMcpPicker(onDismiss = { chooseWebViewExtension = false }) { extension ->
         addDraft = ClaudeMcpAddRequest(
@@ -569,14 +604,23 @@ private fun McpPage(deps: ClaudeSettingsDeps) {
     Text("Quick presets", fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold, color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.7f))
     val tiles = listOf(
         ClaudeMcpPreset("Custom Plugin MCP", "Pick an installed plugin", Icons.Outlined.Extension, ClaudeTerracotta, null),
-    ) + presets + ClaudeMcpPreset("Custom server", "Any stdio, HTTP or SSE server", Icons.Outlined.Add, ClaudeAccent, null)
+    ) + presets +
+        // REA runs in the terminal's proot-distro Ubuntu: com.termux builds only; its tile picks the tool groups
+        listOfNotNull(
+            if (com.example.gemini.data.local.LocalEnvironmentManager.isTermuxPackage(context))
+                ClaudeMcpPreset("REA", "Reverse engineering · APK & native", Icons.Outlined.BugReport, com.example.gemini.theme.AppColors.accentPink, null)
+            else null
+        ) +
+        ClaudeMcpPreset("Custom server", "Any stdio, HTTP or SSE server", Icons.Outlined.Add, ClaudeAccent, null)
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         tiles.chunked(2).forEach { row ->
             Row(Modifier.fillMaxWidth().height(IntrinsicSize.Min), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 row.forEach { p ->
                     val req = p.request
+                    val isRea = p.name == "REA" && req == null
                     // The plugin developer may already be added under its old name
-                    val added = req != null && servers.any { it.name == req.name || (bridge.isDeveloperMcpName(req.name) && bridge.isDeveloperMcpName(it.name)) }
+                    val added = if (isRea) reaServers.isNotEmpty()
+                        else req != null && servers.any { it.name == req.name || (bridge.isDeveloperMcpName(req.name) && bridge.isDeveloperMcpName(it.name)) }
                     val busy = req != null && req.name in ops
                     com.example.gemini.ui.settings.McpPresetTile(
                         name = p.name,
@@ -585,11 +629,13 @@ private fun McpPage(deps: ClaudeSettingsDeps) {
                         accent = p.accent,
                         added = added,
                         addedLabel = "Added",
-                        enabled = !added && !busy,
+                        // REA can be added more than once (different tool groups)
+                        enabled = isRea || (!added && !busy),
                         modifier = Modifier.weight(1f).fillMaxHeight()
                     ) {
                         when {
                             req != null -> addDraft = req
+                            isRea -> showReaDialog = true
                             p.name == "Custom server" -> addDraft = ClaudeMcpAddRequest(name = "")
                             else -> chooseWebViewExtension = true
                         }
@@ -746,7 +792,7 @@ private fun McpPage(deps: ClaudeSettingsDeps) {
     }
 }
 
-private fun transportColor(transport: String) = if (transport == "stdio") Color(0xFF7B1FA2) else Color(0xFF1976D2)
+private fun transportColor(transport: String) = if (transport == "stdio") com.example.gemini.theme.AppColors.accentAlt else com.example.gemini.theme.AppColors.info
 
 @Composable
 private fun TransportBadge(transport: String) = Badge(if (transport == "stdio") "Stdio" else transport.uppercase(), transportColor(transport))
@@ -854,10 +900,28 @@ private fun PluginsPage(deps: ClaudeSettingsDeps) {
     var query by remember { mutableStateOf("") }
     var marketSource by remember { mutableStateOf("") }
     var addingMarket by remember { mutableStateOf<String?>(null) }
+    // Marketplaces tab: the marketplace whose plugins are shown under it, and the filter of that list
+    var expandedMarket by remember { mutableStateOf<String?>(null) }
+    var marketQuery by remember { mutableStateOf("") }
+    var namesBeforeAdd by remember { mutableStateOf<Set<String>>(emptySet()) }
+    var scrollToMarket by remember { mutableStateOf<String?>(null) }
+    // a repository Claude couldn't add as a marketplace: offer the "Set up with AI" request (the CLI's error is a toast)
+    var aiSetup by remember { mutableStateOf<String?>(null) }
+    var lastFailed by remember { mutableStateOf<String?>(null) }
     LaunchedEffect(Unit) { deps.config.loadPlugins() }
-    // the field empties once the marketplace add has finished
+    // the field empties once the marketplace add has finished, and the marketplace just added opens with its
+    // plugins (the list is reloaded before the action ends), so they can be installed right there
     LaunchedEffect(ops) {
-        addingMarket?.let { if (it !in ops) { addingMarket = null; marketSource = "" } }
+        addingMarket?.let { src ->
+            if (src !in ops) {
+                val markets = data?.marketplaces.orEmpty()
+                val added = markets.firstOrNull { it.name !in namesBeforeAdd } ?: markets.firstOrNull { sameMarketSource(it, src) }
+                added?.let { expandedMarket = it.name; marketQuery = ""; scrollToMarket = it.name }
+                if (added == null) { aiSetup = src; lastFailed = src } else lastFailed = null
+                addingMarket = null
+                marketSource = ""
+            }
+        }
     }
 
     // the catalog has thousands of plugins: search once typing pauses, off the main thread
@@ -891,10 +955,29 @@ private fun PluginsPage(deps: ClaudeSettingsDeps) {
             return@Column
         }
         val installedIds = remember(d) { d.plugins.installed.map { it.key }.toSet() }
+        // every marketplace's plugins (ids are name@marketplace), the installed ones included
+        val byMarket = remember(d) {
+            val availableIds = d.plugins.available.map { it.key }.toSet()
+            (d.plugins.available + d.plugins.installed.filter { it.key !in availableIds })
+                .groupBy { it.key.substringAfter('@', "") }
+                .mapValues { (_, list) -> list.sortedBy { it.name.lowercase() } }
+        }
+        val listState = androidx.compose.foundation.lazy.rememberLazyListState()
+        val bounce = com.example.gemini.ui.components.rememberBouncyLazyScroll(listState)
+        LaunchedEffect(scrollToMarket, d) {
+            val name = scrollToMarket ?: return@LaunchedEffect
+            val i = d.marketplaces.indexOfFirst { it.name == name }
+            // the Marketplaces tab lists "about" and "add" first; only the opened marketplace has rows under it
+            if (tab == 2 && i >= 0) listState.animateScrollToItem(2 + i)
+            scrollToMarket = null
+        }
         androidx.compose.foundation.lazy.LazyColumn(
-            Modifier.fillMaxSize(),
+            Modifier.fillMaxSize().then(bounce.modifier),
+            state = listState,
             contentPadding = androidx.compose.foundation.layout.PaddingValues(16.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp)
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+            userScrollEnabled = bounce.userScrollEnabled,
+            overscrollEffect = bounce.overscrollEffect
         ) {
             when (tab) {
                 0 -> {
@@ -959,18 +1042,22 @@ private fun PluginsPage(deps: ClaudeSettingsDeps) {
                 }
                 else -> {
                     item(key = "about") {
-                        Hint("A marketplace is a catalog of plugins (a git repo with a marketplace.json). Discover lists the plugins of every marketplace added here; refresh one to get its newest plugins.")
+                        Hint("A marketplace is a catalog of plugins (a git repo with a marketplace.json). Tap one to see its plugins and install them here; Discover lists the plugins of every marketplace. Refresh one to get its newest plugins.")
                     }
                     item(key = "add") {
                         ClaudeCard {
                             SectionTitle("Add a marketplace")
                             Hint("GitHub owner/repo, a git URL, or a URL to marketplace.json")
+                            lastFailed?.let { failed ->
+                                com.example.gemini.ui.settings.SetupWithAiLink(ClaudeAccent) { aiSetup = failed }
+                            }
                             Spacer(Modifier.height(6.dp))
                             Row(verticalAlignment = Alignment.CenterVertically) {
                                 OutlinedTextField(marketSource, { marketSource = it.trim() }, singleLine = true, placeholder = { Text("owner/repo") }, modifier = Modifier.weight(1f))
                                 Spacer(Modifier.width(8.dp))
                                 val adding = addingMarket != null
                                 Button(onClick = {
+                                    namesBeforeAdd = d.marketplaces.map { it.name }.toSet()
                                     addingMarket = marketSource
                                     deps.config.pluginAction("marketplace-add", ClaudePluginAction(source = marketSource))
                                 }, enabled = marketSource.isNotBlank() && !adding, colors = ButtonDefaults.buttonColors(containerColor = ClaudeAccent)) {
@@ -979,23 +1066,64 @@ private fun PluginsPage(deps: ClaudeSettingsDeps) {
                             }
                         }
                     }
-                    items(d.marketplaces.size, key = { "m_" + d.marketplaces[it].name }) { i ->
-                        val m = d.marketplaces[i]
-                        val op = ops[m.name]
-                        ClaudeCard {
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                Column(Modifier.weight(1f)) {
-                                    Text(m.name, fontWeight = FontWeight.SemiBold, fontSize = 13.5.sp)
-                                    Hint(listOfNotNull(m.repo, m.url, m.source).firstOrNull().orEmpty())
+                    d.marketplaces.forEach { m ->
+                        val plugins = byMarket[m.name].orEmpty()
+                        val open = expandedMarket == m.name
+                        item(key = "m_" + m.name) {
+                            val op = ops[m.name]
+                            ClaudeCard {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Row(
+                                        Modifier.weight(1f).clickable { expandedMarket = if (open) null else m.name; marketQuery = "" },
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Column(Modifier.weight(1f)) {
+                                            Text(m.name, fontWeight = FontWeight.SemiBold, fontSize = 13.5.sp)
+                                            Hint(listOfNotNull("${plugins.size} plugin${if (plugins.size == 1) "" else "s"}", listOfNotNull(m.repo, m.url, m.source).firstOrNull()).joinToString(" · "))
+                                        }
+                                        Icon(if (open) Icons.Outlined.ExpandLess else Icons.Outlined.ExpandMore, if (open) "Hide plugins" else "Show plugins")
+                                    }
+                                    if (op != null) PluginProgress(op)
+                                    else {
+                                        IconButton(onClick = { deps.config.pluginAction("marketplace-update", ClaudePluginAction(name = m.name)) }) {
+                                            Icon(Icons.Outlined.Refresh, "Refresh catalog")
+                                        }
+                                        IconButton(onClick = { deps.config.pluginAction("marketplace-remove", ClaudePluginAction(name = m.name)) }) {
+                                            Icon(Icons.Outlined.Delete, "Remove", tint = QuotaRed.copy(alpha = 0.8f))
+                                        }
+                                    }
                                 }
-                                if (op != null) PluginProgress(op)
-                                else {
-                                    IconButton(onClick = { deps.config.pluginAction("marketplace-update", ClaudePluginAction(name = m.name)) }) {
-                                        Icon(Icons.Outlined.Refresh, "Refresh catalog")
+                            }
+                        }
+                        if (open) {
+                            // its plugins, to install right here (the same as from Discover)
+                            if (plugins.size > 8) item(key = "mq_" + m.name) {
+                                OutlinedTextField(marketQuery, { marketQuery = it }, singleLine = true, placeholder = { Text("Search ${plugins.size} plugins in ${m.name}") },
+                                    modifier = Modifier.fillMaxWidth().padding(start = 12.dp))
+                            }
+                            val q = marketQuery.trim().lowercase()
+                            val shown = if (q.isEmpty()) plugins else plugins.filter { "${it.name}\n${it.description}\n${it.category.orEmpty()}".lowercase().contains(q) }
+                            if (plugins.isEmpty()) item(key = "me_" + m.name) {
+                                Box(Modifier.padding(start = 12.dp)) { Hint("No plugins in this marketplace yet. Refresh it if it was just added.") }
+                            }
+                            items(shown.size, key = { "mp_" + m.name + "_" + shown[it].key }) { j ->
+                                val p = shown[j]
+                                val pop = ops[p.key]
+                                ClaudeCard(Modifier.padding(start = 12.dp)) {
+                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                        Column(Modifier.weight(1f)) {
+                                            Text(p.name, fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
+                                            p.category?.let { Hint(it) }
+                                        }
+                                        when {
+                                            pop != null -> PluginProgress(pop)
+                                            p.key in installedIds -> Text("Installed", fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = QuotaGreen)
+                                            else -> Button(onClick = { deps.config.pluginAction("install", ClaudePluginAction(plugin = p.key, scope = "user")) },
+                                                colors = ButtonDefaults.buttonColors(containerColor = ClaudeAccent)) { Text("Install", fontSize = 12.sp) }
+                                        }
                                     }
-                                    IconButton(onClick = { deps.config.pluginAction("marketplace-remove", ClaudePluginAction(name = m.name)) }) {
-                                        Icon(Icons.Outlined.Delete, "Remove", tint = QuotaRed.copy(alpha = 0.8f))
-                                    }
+                                    if (p.description.isNotBlank()) Text(p.description, fontSize = 11.5.sp, maxLines = 2, overflow = TextOverflow.Ellipsis,
+                                        color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.65f))
                                 }
                             }
                         }
@@ -1004,6 +1132,18 @@ private fun PluginsPage(deps: ClaudeSettingsDeps) {
             }
         }
     }
+    aiSetup?.let { src ->
+        com.example.gemini.ui.settings.SetupWithAiDialog(src, com.example.gemini.domain.model.AgentKind.CLAUDE, "Claude Code found no plugin marketplace in it") { aiSetup = null }
+    }
+}
+
+/** Whether marketplace [m] is the one added from [source] (owner/repo, a GitHub URL or a git URL). */
+private fun sameMarketSource(m: com.example.gemini.data.agent.claude.ClaudeMarketplace, source: String): Boolean {
+    fun norm(x: String) = x.trim().trimEnd('/').removeSuffix(".git").lowercase()
+        .removePrefix("https://").removePrefix("http://").removePrefix("www.").removePrefix("github.com/")
+    val src = norm(source)
+    if (src.isEmpty()) return false
+    return listOfNotNull(m.repo, m.url, m.source).map(::norm).any { it == src || it.endsWith("/$src") || src.endsWith("/$it") }
 }
 
 /** The running (or queued) action of one plugin / marketplace. */

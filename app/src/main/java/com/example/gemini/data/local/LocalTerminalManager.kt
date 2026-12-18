@@ -66,7 +66,9 @@ class LocalPtySession(
     initialCols: Int = 80,
     initialRows: Int = 24,
     initialWidthPx: Int = 800,
-    initialHeightPx: Int = 480
+    initialHeightPx: Int = 480,
+    /** False for one-off runs (the Run panel): they show their own status, so no "Press Enter to close tab" line. */
+    val showExitNotice: Boolean = true
 ) : TerminalSessionClient {
     private val TAG = "AntiGemTerminal"
 
@@ -872,17 +874,14 @@ class LocalPtySession(
         try {
             val winIdx = tmuxWindowIndex ?: 1
             Log.d(TAG, "[$id] Starting SSH connection to $sshUser@$sshHost:$sshPort (winIdx=$winIdx)...")
-            val jsch = JSch()
-            val session = jsch.getSession(sshUser, sshHost, sshPort)
-            session.setPassword(sshPass)
-
-            val config = Properties().apply {
-                put("StrictHostKeyChecking", "no")
-                put("PreferredAuthentications", "password,keyboard-interactive,publickey")
-                put("ConnectTimeout", "10000")
+            if (sshHost.isBlank() || sshUser.isBlank()) {
+                notifySessionClosed(
+                    if (AuthPreferences.currentRemoteMode) "SSH is not set up. Open Settings > Servers and enter the SSH host, user and password or key."
+                    else "SSH is not set up. Open Settings > Terminal and enter the SSH host and user."
+                )
+                return@withContext
             }
-            session.setConfig(config)
-            session.connect(10000)
+            val session = com.example.gemini.data.ssh.SshSessionFactory.open(sshHost, sshPort, sshUser, sshPass, connectTimeoutMs = 10000, keepAliveMs = 20000)
             jschSession = session
             Log.d(TAG, "[$id] SSH transport connected successfully")
 
@@ -928,6 +927,19 @@ class LocalPtySession(
             sshIn = channel.inputStream
             sshOut = channel.outputStream
 
+            // A one-off command (Run configurations, chat commands) runs in its own tmux session on the server
+            if (!initialCommand.isNullOrBlank()) {
+                sessionScope.launch(Dispatchers.IO) {
+                    var waited = 0
+                    while (!tmuxParser.isControlModeActive && waited < 10_000) {
+                        delay(100)
+                        waited += 100
+                    }
+                    delay(400)
+                    write(initialCommand + "\n")
+                }
+            }
+
             val buffer = ByteArray(4096)
             val inputStream = channel.inputStream
             while (channel.isConnected && isActive) {
@@ -942,10 +954,13 @@ class LocalPtySession(
             }
         } catch (e: Exception) {
             Log.e(TAG, "[$id] SSH session error", e)
-            notifySessionClosed("SSH Error: ${e.localizedMessage}")
+            notifySessionClosed(
+                "SSH not connected to $sshUser@$sshHost:$sshPort. " +
+                    com.example.gemini.data.remote.RemoteServerManager.friendly(e)
+            )
         } finally {
             Log.d(TAG, "[$id] SSH loop terminated")
-            notifySessionClosed()
+            notifySessionClosed(if (tmuxParser.isControlModeActive) null else "The SSH connection to $sshHost:$sshPort closed before the terminal started.")
         }
     }
 
@@ -953,7 +968,12 @@ class LocalPtySession(
         if (_isExited.value) return
         _isExited.value = true
         Log.d(TAG, "[$id] notifySessionClosed: reason=$reason")
-        val msg = "\r\n\r\n\u001b[1;33m[Process completed - Press Enter to close tab]\u001b[0m\r\n"
+        val why = if (reason.isNullOrBlank()) "" else "\r\n\r\n\u001b[1;31m$reason\u001b[0m"
+        if (!showExitNotice) {
+            if (why.isNotEmpty()) writeToEmulator("$why\r\n")
+            return
+        }
+        val msg = "$why\r\n\r\n\u001b[1;33m[Process completed - Press Enter to close tab]\u001b[0m\r\n"
         writeToEmulator(msg)
     }
 
@@ -1234,6 +1254,13 @@ object LocalTerminalManager {
             return
         }
 
+        // the server starts with the agent flags: right after the first install the user has not chosen the agents
+        // yet (it would start Antigravity only); the agent choice starts it then
+        if (!com.example.gemini.data.agent.AgentPreferences.hasChosenSync(context)) {
+            Log.d(TAG, "[AutoLaunch] Agents not chosen yet, deferring the server start until the choice is made")
+            return
+        }
+
         if (LocalServerManager.hasServerScript(context)) {
             Log.d(TAG, "[AutoLaunch] Server script found in home directory, launching local server...")
             LocalServerManager.startServer(context, forceRestart = false)
@@ -1250,7 +1277,9 @@ object LocalTerminalManager {
 
         val authPrefs = AuthPreferences(context)
         val defaultUseSsh = false
-        val useSsh = authPrefs.useSshTerminal.firstOrNull() ?: defaultUseSsh
+        // a PC in use (Connect to PC) without shell access: this phone's own terminal
+        val useSsh = AuthPreferences.remoteShell ||
+            (AuthPreferences.pcOverride == null && (authPrefs.useSshTerminal.firstOrNull() ?: defaultUseSsh))
         val host = authPrefs.termuxSshHost.firstOrNull() ?: "127.0.0.1"
         val port = authPrefs.termuxSshPort.firstOrNull() ?: 8022
         val user = authPrefs.termuxSshUser.firstOrNull() ?: "root"
@@ -1371,16 +1400,7 @@ object LocalTerminalManager {
     ): List<TmuxWindowInfo> = withContext(Dispatchers.IO) {
         try {
             Log.d(TAG, "[Probe] Connecting SSH to $user@$host:$port for window probe...")
-            val jsch = JSch()
-            val session = jsch.getSession(user, host, port)
-            session.setPassword(pass)
-            val config = Properties().apply {
-                put("StrictHostKeyChecking", "no")
-                put("PreferredAuthentications", "password,keyboard-interactive,publickey")
-                put("ConnectTimeout", "4000")
-            }
-            session.setConfig(config)
-            session.connect(4000)
+            val session = com.example.gemini.data.ssh.SshSessionFactory.open(host, port, user, pass, connectTimeoutMs = 4000)
 
             try {
                 val probeCmd = UNIVERSAL_SSH_PATH +
@@ -1506,7 +1526,9 @@ object LocalTerminalManager {
         val authPrefs = AuthPreferences(context)
         managerScope.launch {
             val defaultUseSsh = false
-            val useSsh = authPrefs.useSshTerminal.firstOrNull() ?: defaultUseSsh
+            // a PC in use (Connect to PC) without shell access: this phone's own terminal
+            val useSsh = AuthPreferences.remoteShell ||
+                (AuthPreferences.pcOverride == null && (authPrefs.useSshTerminal.firstOrNull() ?: defaultUseSsh))
             val host = authPrefs.termuxSshHost.firstOrNull() ?: "127.0.0.1"
             val port = authPrefs.termuxSshPort.firstOrNull() ?: 8022
             val user = authPrefs.termuxSshUser.firstOrNull() ?: "root"

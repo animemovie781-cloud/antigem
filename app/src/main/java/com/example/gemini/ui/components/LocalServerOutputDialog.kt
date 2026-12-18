@@ -7,11 +7,12 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.PlayArrow
-import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -79,10 +80,10 @@ fun LocalServerOutputDialog(
         }
     }
 
-    val dialogBg = if (isDark) Color(0xFF141414) else Color(0xFF1E1E1E)
-    val dialogBorder = BorderStroke(1.dp, Color(0xFF2C2C2C))
-    val consoleBg = Color(0xFF000000)
-    val textPrimary = Color(0xFFEEEEEE)
+    val dialogBg = com.example.gemini.theme.AppColors.editorBg
+    val dialogBorder = BorderStroke(1.dp, com.example.gemini.theme.AppColors.editorBorder)
+    val consoleBg = com.example.gemini.theme.AppColors.terminalBg
+    val textPrimary = com.example.gemini.theme.AppColors.editorText
 
     Dialog(
         onDismissRequest = onDismiss,
@@ -120,12 +121,12 @@ fun LocalServerOutputDialog(
                     ) {
                         // Static Status Dot (no animation/blinking)
                         val dotColor = when (status) {
-                            is LocalServerStatus.Running -> Color(0xFF22C55E)
-                            is LocalServerStatus.Starting -> Color(0xFFF59E0B)
-                            is LocalServerStatus.Stopping -> Color(0xFFF59E0B)
-                            is LocalServerStatus.Stopped -> Color(0xFF9CA3AF)
-                            is LocalServerStatus.Error -> Color(0xFFEF4444)
-                            is LocalServerStatus.Idle -> Color(0xFF9CA3AF)
+                            is LocalServerStatus.Running -> com.example.gemini.theme.AppColors.success
+                            is LocalServerStatus.Starting -> com.example.gemini.theme.AppColors.warning
+                            is LocalServerStatus.Stopping -> com.example.gemini.theme.AppColors.warning
+                            is LocalServerStatus.Stopped -> com.example.gemini.theme.AppColors.editorMuted
+                            is LocalServerStatus.Error -> com.example.gemini.theme.AppColors.danger
+                            is LocalServerStatus.Idle -> com.example.gemini.theme.AppColors.editorMuted
                         }
 
                         Box(
@@ -137,7 +138,7 @@ fun LocalServerOutputDialog(
 
                         Column {
                             Text(
-                                text = "Local Server Logs",
+                                text = if (AuthPreferences.currentRemoteMode) "Server Logs (SSH)" else "Local Server Logs",
                                 fontSize = 15.sp,
                                 fontWeight = FontWeight.Bold,
                                 color = textPrimary
@@ -165,18 +166,47 @@ fun LocalServerOutputDialog(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(4.dp)
                     ) {
-                        // Restart / Start Button
+                        // Copy Button: copies the whole log shown below
                         IconButton(
-                            onClick = { LocalServerManager.restartServer(context) },
-                            enabled = status !is LocalServerStatus.Stopping,
+                            onClick = {
+                                val session = serverSession
+                                val text = if (session != null) {
+                                    session.terminalSession.emulator?.screen?.getTranscriptText() ?: ""
+                                } else {
+                                    com.example.gemini.data.remote.RemoteServerManager.log.value
+                                }
+                                if (text.isBlank()) {
+                                    AppToastHelper.showToast("The log is empty", ChatToastType.INFO)
+                                } else {
+                                    val clipboard = context.getSystemService(android.content.Context.CLIPBOARD_SERVICE) as? android.content.ClipboardManager
+                                    clipboard?.setPrimaryClip(android.content.ClipData.newPlainText("Server log", text))
+                                    AppToastHelper.showToast("Log copied", ChatToastType.SUCCESS)
+                                }
+                            },
                             modifier = Modifier.size(34.dp)
                         ) {
                             Icon(
-                                imageVector = if (status is LocalServerStatus.Running) Icons.Default.Refresh else Icons.Default.PlayArrow,
-                                contentDescription = "Restart Server",
-                                tint = if (status is LocalServerStatus.Stopping) Color.Gray else ClaudeTerracotta,
+                                imageVector = Icons.Default.ContentCopy,
+                                contentDescription = "Copy log",
+                                tint = textPrimary,
                                 modifier = Modifier.size(18.dp)
                             )
+                        }
+
+                        // Start Button (only while the server is not running)
+                        if (status !is LocalServerStatus.Running && status !is LocalServerStatus.Starting) {
+                            IconButton(
+                                onClick = { LocalServerManager.restartServer(context) },
+                                enabled = status !is LocalServerStatus.Stopping,
+                                modifier = Modifier.size(34.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.PlayArrow,
+                                    contentDescription = "Start Server",
+                                    tint = if (status is LocalServerStatus.Stopping) Color.Gray else ClaudeTerracotta,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
                         }
 
                         // Stop Button (Ctrl+C / terminate child processes)
@@ -188,7 +218,7 @@ fun LocalServerOutputDialog(
                                 Icon(
                                     imageVector = Icons.Default.Stop,
                                     contentDescription = "Stop Server",
-                                    tint = Color(0xFFEF4444),
+                                    tint = com.example.gemini.theme.AppColors.danger,
                                     modifier = Modifier.size(20.dp)
                                 )
                             }
@@ -218,7 +248,7 @@ fun LocalServerOutputDialog(
                         .weight(1f)
                         .clip(RoundedCornerShape(12.dp)),
                     color = consoleBg,
-                    border = BorderStroke(1.dp, Color(0xFF222222))
+                    border = BorderStroke(1.dp, com.example.gemini.theme.AppColors.editorBorder)
                 ) {
                     val currentSession = serverSession
                     if (currentSession != null) {
@@ -300,6 +330,31 @@ fun LocalServerOutputDialog(
                                 .background(consoleBg)
                                 .padding(horizontal = 4.dp, vertical = 4.dp)
                         )
+                    } else if (AuthPreferences.currentRemoteMode) {
+                        // the bridge runs on the server: show its log, read over SSH
+                        val remoteLog by com.example.gemini.data.remote.RemoteServerManager.log.collectAsState()
+                        val sshState by com.example.gemini.data.remote.RemoteServerManager.sshState.collectAsState()
+                        LaunchedEffect(Unit) {
+                            while (true) {
+                                com.example.gemini.data.remote.RemoteServerManager.refreshLog(context)
+                                kotlinx.coroutines.delay(3000)
+                            }
+                        }
+                        Column(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .background(consoleBg)
+                                .padding(10.dp)
+                                .verticalScroll(androidx.compose.foundation.rememberScrollState(), reverseScrolling = true)
+                        ) {
+                            Text(
+                                text = remoteLog.ifBlank { "SSH: ${sshState.message}\n\nNo log yet. Tap 'Restart' above to start the bridge on the server." },
+                                fontFamily = FontFamily.Monospace,
+                                fontSize = 10.sp,
+                                lineHeight = 13.sp,
+                                color = com.example.gemini.theme.AppColors.editorText
+                            )
+                        }
                     } else {
                         Box(
                             modifier = Modifier
@@ -312,7 +367,7 @@ fun LocalServerOutputDialog(
                                 text = "No bridge process running.\nTap 'Restart' above to run agy_ide_bridge",
                                 fontFamily = FontFamily.Monospace,
                                 fontSize = 12.sp,
-                                color = Color(0xFF71717A),
+                                color = com.example.gemini.theme.AppColors.editorMuted,
                                 lineHeight = 18.sp
                             )
                         }

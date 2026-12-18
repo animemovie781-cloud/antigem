@@ -126,7 +126,9 @@ sealed class MarkdownBlock {
         val fullError: String = "",
         val errorCode: Int? = null,
         val errorId: String = "",
-        val rawJson: String = ""
+        val rawJson: String = "",
+        /** A fix the card offers as a button ("opencode_providers": reconnect in Settings → OpenCode → Providers). */
+        val action: String? = null
     ) : MarkdownBlock()
     @androidx.compose.runtime.Immutable
     data class Header(val level: Int, val text: String) : MarkdownBlock()
@@ -144,8 +146,14 @@ sealed class MarkdownBlock {
     data class Math(val latex: String, val isDisplay: Boolean = true) : MarkdownBlock()
     @androidx.compose.runtime.Immutable
     data class Mermaid(val code: String) : MarkdownBlock()
+    /** smiles / functionplot / jsxgraph / matter / tikz: drawn from the STEM bundle (Settings → STEM & diagrams). */
+    @androidx.compose.runtime.Immutable
+    data class Stem(val kind: StemKind, val code: String) : MarkdownBlock()
     @androidx.compose.runtime.Immutable
     data class InteractiveUi(val htmlCode: String, val title: String = "Interactive App") : MarkdownBlock()
+    /** An ```antigem-memory block (Agent memory): shown as a chip; [complete] once its closing fence arrived. */
+    @androidx.compose.runtime.Immutable
+    data class MemoryChip(val body: String, val complete: Boolean) : MarkdownBlock()
     @androidx.compose.runtime.Immutable
     data class Image(val alt: String, val url: String) : MarkdownBlock()
 
@@ -206,6 +214,12 @@ fun MarkdownBlockView(
         }
         is MarkdownBlock.Mermaid -> {
             MermaidDiagramView(code = block.code, modifier = modifier)
+        }
+        is MarkdownBlock.MemoryChip -> {
+            MemoryChipView(body = block.body, complete = block.complete, modifier = modifier)
+        }
+        is MarkdownBlock.Stem -> {
+            StemBlockView(kind = block.kind, code = block.code, modifier = modifier)
         }
         is MarkdownBlock.Code -> {
             CodeBlock(code = block.code, language = block.language, modifier = modifier)
@@ -383,37 +397,37 @@ fun MarkdownAlertView(
     val isDark = isAppInDarkTheme()
     val style = when (alert.type) {
         AlertType.NOTE -> AlertStyle(
-            accentColor = Color(0xFF3B82F6),
-            lightBg = Color(0xFFEFF6FF),
-            darkBg = Color(0x223B82F6),
+            accentColor = com.example.gemini.theme.AppColors.info,
+            lightBg = com.example.gemini.theme.AppColors.infoContainer,
+            darkBg = com.example.gemini.theme.AppColors.info.copy(alpha = 0.13f),
             defaultTitle = "Note",
             icon = Icons.Outlined.Info
         )
         AlertType.TIP -> AlertStyle(
-            accentColor = Color(0xFF10B981),
-            lightBg = Color(0xFFECFDF5),
-            darkBg = Color(0x2210B981),
+            accentColor = com.example.gemini.theme.AppColors.success,
+            lightBg = com.example.gemini.theme.AppColors.successContainer,
+            darkBg = com.example.gemini.theme.AppColors.success.copy(alpha = 0.13f),
             defaultTitle = "Tip",
             icon = Icons.Outlined.Lightbulb
         )
         AlertType.IMPORTANT -> AlertStyle(
-            accentColor = Color(0xFF8B5CF6),
-            lightBg = Color(0xFFF5F3FF),
-            darkBg = Color(0x228B5CF6),
+            accentColor = com.example.gemini.theme.AppColors.accentAlt,
+            lightBg = com.example.gemini.theme.AppColors.fill,
+            darkBg = com.example.gemini.theme.AppColors.accentAlt.copy(alpha = 0.13f),
             defaultTitle = "Important",
             icon = Icons.Outlined.PriorityHigh
         )
         AlertType.WARNING -> AlertStyle(
-            accentColor = Color(0xFFF59E0B),
-            lightBg = Color(0xFFFFFBEB),
-            darkBg = Color(0x22F59E0B),
+            accentColor = com.example.gemini.theme.AppColors.warning,
+            lightBg = com.example.gemini.theme.AppColors.warningContainer,
+            darkBg = com.example.gemini.theme.AppColors.warning.copy(alpha = 0.13f),
             defaultTitle = "Warning",
             icon = Icons.Outlined.Warning
         )
         AlertType.CAUTION -> AlertStyle(
-            accentColor = Color(0xFFEF4444),
-            lightBg = Color(0xFFFEF2F2),
-            darkBg = Color(0x22EF4444),
+            accentColor = com.example.gemini.theme.AppColors.danger,
+            lightBg = com.example.gemini.theme.AppColors.dangerContainer,
+            darkBg = com.example.gemini.theme.AppColors.danger.copy(alpha = 0.13f),
             defaultTitle = "Caution",
             icon = Icons.Outlined.Report
         )
@@ -540,13 +554,19 @@ fun NativeMathView(
             .removePrefix("$").removeSuffix("$")
             .trim()
     }
+    // \ce{...} / \pu{...} chemistry rewritten into plain LaTeX (Settings → STEM & diagrams → Chemical equations)
+    val chemOn = com.example.gemini.data.render.RenderComponent.CHEM in com.example.gemini.data.render.RenderBundle.active.collectAsState().value
+    val texLatex = remember(cleanLatex, chemOn) {
+        if (chemOn) com.example.gemini.data.render.ChemNotation.expand(cleanLatex) else cleanLatex
+    }
+    val isChem = texLatex != cleanLatex
 
-    val cacheKey = cleanLatex.hashCode() * 31 + textColor * 7 + textSizePx.toInt()
-    val jLatexDrawable = remember(cleanLatex, textColor, textSizePx, isDark) {
+    val cacheKey = texLatex.hashCode() * 31 + textColor * 7 + textSizePx.toInt()
+    val jLatexDrawable = remember(texLatex, textColor, textSizePx, isDark) {
         mathDrawableCache.get(cacheKey) ?: run {
             val built = try {
-                // First attempt: Colorized LaTeX formula with syntax highlighting
-                val colorizedLatex = colorizeLatexEquation(cleanLatex, isDark)
+                // First attempt: Colorized LaTeX formula with syntax highlighting (chemistry stays one colour)
+                val colorizedLatex = if (isChem) texLatex else colorizeLatexEquation(texLatex, isDark)
                 JLatexMathDrawable.builder(colorizedLatex)
                     .textSize(textSizePx)
                     .color(textColor)
@@ -555,7 +575,7 @@ fun NativeMathView(
             } catch (_: Exception) {
                 try {
                     // Fallback: Standard monochrome native LaTeX
-                    JLatexMathDrawable.builder(cleanLatex)
+                    JLatexMathDrawable.builder(texLatex)
                         .textSize(textSizePx)
                         .color(textColor)
                         .background(android.graphics.Color.TRANSPARENT)
@@ -644,13 +664,19 @@ fun MermaidDiagramView(
     }
 
     val mermaidTheme = if (isDark) "dark" else "default"
-    val htmlContent = remember(safeCode, mermaidTheme) {
+    // the bundled copy when installed and switched on (Settings → STEM & diagrams), else the CDN
+    remember { com.example.gemini.data.render.RenderBundle.init(context) }
+    val renderActive by com.example.gemini.data.render.RenderBundle.active.collectAsState()
+    val mermaidSrc = if (com.example.gemini.data.render.RenderComponent.MERMAID in renderActive)
+        "${com.example.gemini.data.render.RenderBundle.BASE_URL}mermaid/mermaid.min.js"
+    else com.example.gemini.data.render.RenderBundle.MERMAID_CDN
+    val htmlContent = remember(safeCode, mermaidTheme, mermaidSrc) {
         """
         <!DOCTYPE html>
         <html>
         <head>
             <meta name="viewport" content="width=device-width, initial-scale=1.0, minimum-scale=0.1, maximum-scale=5.0, user-scalable=yes">
-            <script src="https://cdn.jsdelivr.net/npm/mermaid@10/dist/mermaid.min.js"></script>
+            <script src="$mermaidSrc"></script>
             <style>
                 * { box-sizing: border-box; }
                 html, body {
@@ -822,7 +848,9 @@ fun MermaidDiagramView(
                         .heightIn(min = 180.dp, max = 420.dp)
                         .padding(6.dp)
                 ) {
-                    AndroidView(
+                    // kept alive while the chat is open (ChatWebViewCache), so scrolling back doesn't draw it again
+                    KeptWebView(
+                        part = "mermaid",
                         factory = { ctx ->
                             android.webkit.WebView(ctx).apply {
                                 layoutParams = android.view.ViewGroup.LayoutParams(
@@ -840,6 +868,7 @@ fun MermaidDiagramView(
                                 settings.useWideViewPort = true
                                 settings.builtInZoomControls = true
                                 settings.displayZoomControls = false
+                                webViewClient = com.example.gemini.data.render.RenderBundle.webViewClient(allowNetwork = true)
                                 tag = htmlContent
                                 loadDataWithBaseURL("https://cdn.jsdelivr.net", htmlContent, "text/html", "UTF-8", null)
                             }
@@ -1072,6 +1101,7 @@ fun MermaidFullscreenDialog(
                                     settings.setSupportZoom(true)
                                     settings.builtInZoomControls = true
                                     settings.displayZoomControls = false
+                                    webViewClient = com.example.gemini.data.render.RenderBundle.webViewClient(allowNetwork = true)
                                     webViewRef = this
                                     loadDataWithBaseURL("https://cdn.jsdelivr.net", htmlContent, "text/html", "UTF-8", null)
                                 }
@@ -1341,9 +1371,9 @@ fun AgentErrorCard(
     var isExpanded by remember { mutableStateOf(false) }
     val isDark = isAppInDarkTheme()
 
-    val cardBg = if (isDark) Color(0xFF2A1515) else Color(0xFFFDECEC)
-    val cardBorder = if (isDark) Color(0xFF742A2A) else Color(0xFFF5C2C2)
-    val errorColor = if (isDark) Color(0xFFFF6B6B) else Color(0xFFD32F2F)
+    val cardBg = com.example.gemini.theme.AppColors.dangerContainer
+    val cardBorder = com.example.gemini.theme.AppColors.dangerContainer
+    val errorColor = if (isDark) com.example.gemini.theme.AppColors.danger else com.example.gemini.theme.AppColors.danger
 
     Surface(
         modifier = modifier
@@ -1442,6 +1472,16 @@ fun AgentErrorCard(
                 )
             }
 
+            // the fix, when the agent knows it (an account to reconnect)
+            if (error.action == com.example.gemini.ui.opencode.OpenCodeUiEvents.ACTION_PROVIDERS) {
+                Spacer(modifier = Modifier.height(8.dp))
+                androidx.compose.material3.OutlinedButton(
+                    onClick = { com.example.gemini.ui.opencode.OpenCodeUiEvents.requestProviders() },
+                    shape = RoundedCornerShape(10.dp),
+                    contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 12.dp, vertical = 4.dp)
+                ) { Text("Reconnect in Settings", fontSize = 12.5.sp) }
+            }
+
             // Full Error / Stack Trace / JSON Accordion if present
             val hasVerboseDetails = error.fullError.isNotBlank() || error.rawJson.isNotBlank() || error.errorId.isNotBlank()
             if (hasVerboseDetails) {
@@ -1481,7 +1521,7 @@ fun AgentErrorCard(
                             .fillMaxWidth()
                             .padding(top = 6.dp)
                             .clip(RoundedCornerShape(8.dp))
-                            .background(if (isDark) Color(0xFF1E1010) else Color(0xFFF7E2E2))
+                            .background(com.example.gemini.theme.AppColors.dangerContainer)
                             .padding(8.dp)
                     ) {
                         if (error.errorId.isNotBlank()) {
@@ -1632,269 +1672,15 @@ fun MarkdownImageView(
 }
 
 /**
- * Renders a local or remote video file (mp4/webm/mov) inline with play/pause and a seek bar.
- * Uses MediaPlayer + TextureView so the video scrolls and clips correctly inside the chat list.
+ * Renders a local or remote video file (mp4/webm/mov) or HLS stream (m3u8) inline: thumbnail and length first, then a player with seek,
+ * double-tap skip, full screen, speed, download and share (see [ChatVideoPlayer]).
  */
 @Composable
 fun MarkdownVideoView(
     video: MarkdownBlock.Video,
     modifier: Modifier = Modifier
 ) {
-    val context = LocalContext.current
-    val coroutineScope = rememberCoroutineScope()
-    val videoUri = remember(video.url) {
-        val raw = video.url.trim()
-        if (raw.startsWith("http://") || raw.startsWith("https://") || raw.startsWith("content://") || raw.startsWith("file://")) {
-            Uri.parse(raw)
-        } else {
-            Uri.fromFile(java.io.File(raw))
-        }
-    }
-    var aspectRatio by remember(video.url) { mutableFloatStateOf(16f / 9f) }
-    var playbackRequested by remember(video.url) { mutableStateOf(false) }
-    var thumbnail by remember(video.url) {
-        mutableStateOf(VideoThumbnailCache.peek(video.url))
-    }
-    LaunchedEffect(video.url) {
-        thumbnail = VideoThumbnailCache.load(context.applicationContext, video.url, videoUri)
-    }
-    var isPrepared by remember(video.url) { mutableStateOf(false) }
-    var isPlaying by remember(video.url) { mutableStateOf(false) }
-    var hasError by remember(video.url) { mutableStateOf(false) }
-    var durationMs by remember(video.url) { mutableIntStateOf(0) }
-    var positionMs by remember(video.url) { mutableIntStateOf(0) }
-    var isSeeking by remember(video.url) { mutableStateOf(false) }
-
-    val player = remember(video.url, playbackRequested) {
-        if (playbackRequested) android.media.MediaPlayer() else null
-    }
-
-    if (player != null) {
-        DisposableEffect(player) {
-            try {
-                player.setDataSource(context, videoUri)
-                player.setOnPreparedListener { mp ->
-                    if (mp.videoWidth > 0 && mp.videoHeight > 0) {
-                        aspectRatio = mp.videoWidth.toFloat() / mp.videoHeight
-                    }
-                    durationMs = mp.duration.coerceAtLeast(0)
-                    isPrepared = true
-                    mp.start()
-                    isPlaying = true
-                }
-                player.setOnCompletionListener {
-                    isPlaying = false
-                    positionMs = durationMs
-                }
-                player.setOnErrorListener { _, _, _ ->
-                    hasError = true
-                    isPlaying = false
-                    true
-                }
-                player.prepareAsync()
-            } catch (e: Exception) {
-                Log.e("MarkdownVideoView", "Failed to open video ${video.url}: ${e.message}")
-                hasError = true
-            }
-            onDispose {
-                try { player.release() } catch (_: Exception) {}
-            }
-        }
-    }
-
-    LaunchedEffect(player, isPlaying) {
-        while (isPlaying && player != null) {
-            if (!isSeeking) {
-                positionMs = try { player.currentPosition } catch (_: Exception) { positionMs }
-            }
-            delay(250)
-        }
-    }
-
-    val togglePlayback: () -> Unit = {
-        if (player == null) {
-            playbackRequested = true
-        } else if (isPrepared) try {
-            if (isPlaying) {
-                player.pause()
-                isPlaying = false
-            } else {
-                if (durationMs > 0 && positionMs >= durationMs - 200) player.seekTo(0)
-                player.start()
-                isPlaying = true
-            }
-        } catch (_: Exception) {}
-    }
-
-    Column(
-        modifier = modifier
-            .fillMaxWidth()
-            .padding(vertical = 6.dp),
-        horizontalAlignment = Alignment.CenterHorizontally
-    ) {
-        Box(
-            contentAlignment = Alignment.Center,
-            modifier = Modifier
-                .heightIn(max = 420.dp)
-                .aspectRatio(aspectRatio)
-                .clip(RoundedCornerShape(12.dp))
-                .background(Color.Black)
-                .clickable(enabled = !hasError && (!playbackRequested || isPrepared)) { togglePlayback() }
-        ) {
-            if (hasError) {
-                Column(
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    modifier = Modifier.padding(16.dp)
-                ) {
-                    Icon(
-                        imageVector = Icons.Outlined.ErrorOutline,
-                        contentDescription = "Failed to load video",
-                        tint = Color.White.copy(alpha = 0.7f),
-                        modifier = Modifier.size(32.dp)
-                    )
-                    Spacer(modifier = Modifier.height(4.dp))
-                    Text(
-                        text = video.alt.ifBlank { "Video could not be loaded" },
-                        fontSize = 11.sp,
-                        color = Color.White.copy(alpha = 0.7f)
-                    )
-                }
-            } else {
-                if (player == null) {
-                    thumbnail?.let { bitmap ->
-                        Image(
-                            bitmap = bitmap.asImageBitmap(),
-                            contentDescription = video.alt.ifBlank { "Video preview" },
-                            contentScale = ContentScale.Crop,
-                            modifier = Modifier.fillMaxSize()
-                        )
-                    }
-                } else {
-                    AndroidView(
-                        factory = { ctx ->
-                            android.view.TextureView(ctx).apply {
-                                surfaceTextureListener = object : android.view.TextureView.SurfaceTextureListener {
-                                    private var surface: android.view.Surface? = null
-
-                                    override fun onSurfaceTextureAvailable(texture: android.graphics.SurfaceTexture, width: Int, height: Int) {
-                                        surface = android.view.Surface(texture)
-                                        try {
-                                            player.setSurface(surface)
-                                            if (isPrepared && !isPlaying) player.seekTo(positionMs.coerceAtLeast(1))
-                                        } catch (_: Exception) {}
-                                    }
-
-                                    override fun onSurfaceTextureSizeChanged(texture: android.graphics.SurfaceTexture, width: Int, height: Int) {}
-
-                                    override fun onSurfaceTextureDestroyed(texture: android.graphics.SurfaceTexture): Boolean {
-                                        try {
-                                            if (player.isPlaying) player.pause()
-                                            player.setSurface(null)
-                                        } catch (_: Exception) {}
-                                        isPlaying = false
-                                        surface?.release()
-                                        surface = null
-                                        return true
-                                    }
-
-                                    override fun onSurfaceTextureUpdated(texture: android.graphics.SurfaceTexture) {}
-                                }
-                            }
-                        },
-                        modifier = Modifier.fillMaxSize()
-                    )
-                }
-
-                if (!isPlaying) {
-                    Surface(
-                        shape = RoundedCornerShape(50),
-                        color = Color.Black.copy(alpha = 0.55f),
-                        modifier = Modifier.size(52.dp)
-                    ) {
-                        Box(contentAlignment = Alignment.Center) {
-                            if (!playbackRequested || isPrepared) {
-                                Icon(
-                                    imageVector = Icons.Filled.PlayArrow,
-                                    contentDescription = "Play",
-                                    tint = Color.White,
-                                    modifier = Modifier.size(32.dp)
-                                )
-                            } else {
-                                CircularProgressIndicator(
-                                    modifier = Modifier.size(22.dp),
-                                    strokeWidth = 2.dp,
-                                    color = Color.White
-                                )
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        if (isPrepared && !hasError && durationMs > 0) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 4.dp)
-            ) {
-                IconButton(onClick = togglePlayback, modifier = Modifier.size(32.dp)) {
-                    Icon(
-                        imageVector = if (isPlaying) Icons.Filled.Pause else Icons.Filled.PlayArrow,
-                        contentDescription = if (isPlaying) "Pause" else "Play",
-                        tint = MaterialTheme.colorScheme.onSurface
-                    )
-                }
-                Slider(
-                    value = positionMs.toFloat().coerceIn(0f, durationMs.toFloat()),
-                    onValueChange = {
-                        isSeeking = true
-                        positionMs = it.toInt()
-                    },
-                    onValueChangeFinished = {
-                        try { player?.seekTo(positionMs) } catch (_: Exception) {}
-                        isSeeking = false
-                    },
-                    valueRange = 0f..durationMs.toFloat(),
-                    modifier = Modifier.weight(1f)
-                )
-                Text(
-                    text = "${formatVideoTime(positionMs)} / ${formatVideoTime(durationMs)}",
-                    fontSize = 10.5.sp,
-                    color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f),
-                    modifier = Modifier.padding(start = 6.dp)
-                )
-                IconButton(
-                    onClick = { ImageDownloadHelper.downloadVideo(context, video.url, video.alt, coroutineScope) },
-                    modifier = Modifier.size(32.dp)
-                ) {
-                    Icon(
-                        imageVector = Icons.Outlined.Download,
-                        contentDescription = "Download video",
-                        tint = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.8f),
-                        modifier = Modifier.size(20.dp)
-                    )
-                }
-            }
-        }
-
-        if (video.alt.isNotBlank()) {
-            Spacer(modifier = Modifier.height(4.dp))
-            Text(
-                text = video.alt,
-                fontSize = 11.5.sp,
-                fontStyle = FontStyle.Italic,
-                color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f),
-                textAlign = TextAlign.Center
-            )
-        }
-    }
-}
-
-private fun formatVideoTime(ms: Int): String {
-    val totalSec = (ms / 1000).coerceAtLeast(0)
-    return "%d:%02d".format(totalSec / 60, totalSec % 60)
+    ChatVideoPlayer(source = video.url, caption = video.alt, modifier = modifier)
 }
 
 private val YOUTUBE_EXTRACT_REGEX = Regex(
@@ -2465,7 +2251,9 @@ fun parseHexOrRgbColor(str: String): Color? {
 private val BR_REGEX = Regex("<br\\s*/?>", RegexOption.IGNORE_CASE)
 
 private val INLINE_MARKDOWN_PATTERN: Pattern = Pattern.compile(
-    "(\\[(.*?)\\]\\(((?:https?|file|conversation)://[^\\s)]+|/[^\\s)]+)\\))|" +       // 1: Markdown Link [text](url)
+    // a link to a file relative to the chat's project folder ([Foo.kt](src/Foo.kt#L42), as VS Code chats write them):
+    // no scheme, and a "/" or "." in it so plain words in parentheses stay text
+    "(\\[(.*?)\\]\\(((?:https?|file|conversation)://[^\\s)]+|/[^\\s)]+|(?![A-Za-z][A-Za-z0-9+.\\-]*:)(?=[^\\s)]*[./])[A-Za-z0-9_.~\\-][^\\s)]*)\\))|" +       // 1: Markdown Link [text](url)
     "(<a\\s+href=[\"']((?:https?|file|conversation)://[^\"']+|/[^\"']+)[\"']\\s*>(.*?)</a>)|" + // 4: HTML Link
     "(file:///[a-zA-Z0-9_./\\-#]+)|" +                                                // 7: Bare file link
     "(conversation://[a-zA-Z0-9_./\\-#]+)|" +                                         // 8: Bare conversation link
@@ -2626,7 +2414,9 @@ private fun buildRichAnnotatedString(
             val linkTitle = fullMatch.substringAfter("[").substringBefore("](")
             val linkUrl = fullMatch.substringAfter("](").substringBeforeLast(")")
             val isConversation = linkUrl.startsWith("conversation://", ignoreCase = true)
-            val isFile = linkUrl.startsWith("file://", ignoreCase = true) || linkUrl.startsWith("/")
+            // a relative path (no scheme) is a file in the chat's project folder; the link handler resolves it
+            val isRelativeFile = !linkUrl.contains("://") && !linkUrl.startsWith("/")
+            val isFile = linkUrl.startsWith("file://", ignoreCase = true) || linkUrl.startsWith("/") || isRelativeFile
 
             if (isConversation) {
                 val convId = linkUrl.removePrefix("conversation://").substringBefore("#").substringBefore("/").trim()
@@ -2647,9 +2437,9 @@ private fun buildRichAnnotatedString(
                 )
                 builder.pushStyle(
                     SpanStyle(
-                        color = Color(0xFF7C3AED),
+                        color = com.example.gemini.theme.AppColors.accentAlt,
                         fontWeight = FontWeight.SemiBold,
-                        background = Color(0xFF7C3AED).copy(alpha = 0.12f)
+                        background = com.example.gemini.theme.AppColors.accentAlt.copy(alpha = 0.12f)
                     )
                 )
                 builder.append(" 💬 $displayLabel ")
@@ -2723,9 +2513,9 @@ private fun buildRichAnnotatedString(
                 )
                 builder.pushStyle(
                     SpanStyle(
-                        color = Color(0xFF7C3AED),
+                        color = com.example.gemini.theme.AppColors.accentAlt,
                         fontWeight = FontWeight.SemiBold,
-                        background = Color(0xFF7C3AED).copy(alpha = 0.12f)
+                        background = com.example.gemini.theme.AppColors.accentAlt.copy(alpha = 0.12f)
                     )
                 )
                 builder.append(" 💬 $displayLabel ")
@@ -2783,9 +2573,9 @@ private fun buildRichAnnotatedString(
             )
             builder.pushStyle(
                 SpanStyle(
-                    color = Color(0xFF7C3AED),
+                    color = com.example.gemini.theme.AppColors.accentAlt,
                     fontWeight = FontWeight.SemiBold,
-                    background = Color(0xFF7C3AED).copy(alpha = 0.12f)
+                    background = com.example.gemini.theme.AppColors.accentAlt.copy(alpha = 0.12f)
                 )
             )
             builder.append(" 💬 $displayLabel ")
@@ -2842,7 +2632,7 @@ private fun buildRichAnnotatedString(
                         fontFamily = FontFamily.Monospace,
                         background = parsedColor.copy(alpha = if (isDark) 0.22f else 0.14f),
                         fontWeight = FontWeight.Bold,
-                        color = if (isDark) Color(0xFFF1F1F4) else Color(0xFF1E1E24),
+                        color = com.example.gemini.theme.AppColors.onBackground,
                         fontSize = 12.5.sp
                     )
                 )
@@ -2852,7 +2642,7 @@ private fun buildRichAnnotatedString(
                 builder.pushStyle(
                     SpanStyle(
                         fontFamily = FontFamily.Monospace,
-                        background = Color(0x24D97706),
+                        background = com.example.gemini.theme.AppColors.warning.copy(alpha = 0.14f),
                         fontWeight = FontWeight.SemiBold,
                         color = ClaudeTerracotta,
                         fontSize = 12.5.sp
@@ -2870,7 +2660,10 @@ private fun buildRichAnnotatedString(
             val textSizePx = if (density != null) with(density) { 14.5.sp.toPx() } else 38f
             val baseColor = if (isDark) android.graphics.Color.parseColor("#F59E0B") else android.graphics.Color.parseColor("#C2410C")
 
-            val colorizedMath = colorizeLatexEquation(mathContent, isDark)
+            // \ce{...} / \pu{...} chemistry rewritten into plain LaTeX (Settings → STEM & diagrams), kept one colour
+            val texMath = if (com.example.gemini.data.render.RenderBundle.isActive(com.example.gemini.data.render.RenderComponent.CHEM))
+                com.example.gemini.data.render.ChemNotation.expand(mathContent) else mathContent
+            val colorizedMath = if (texMath != mathContent) texMath else colorizeLatexEquation(mathContent, isDark)
             val drawable = try {
                 JLatexMathDrawable.builder(colorizedMath)
                     .textSize(textSizePx)
@@ -2879,7 +2672,7 @@ private fun buildRichAnnotatedString(
                     .build()
             } catch (_: Exception) {
                 try {
-                    JLatexMathDrawable.builder(mathContent)
+                    JLatexMathDrawable.builder(texMath)
                         .textSize(textSizePx)
                         .color(baseColor)
                         .background(android.graphics.Color.TRANSPARENT)
@@ -2995,8 +2788,8 @@ private fun buildRichAnnotatedString(
                     fontFamily = FontFamily.Monospace,
                     fontSize = 12.sp,
                     fontWeight = FontWeight.SemiBold,
-                    background = if (isDark) Color(0xFF2A2B36) else Color(0xFFE2E8F0),
-                    color = if (isDark) Color(0xFFF1F1F4) else Color(0xFF1E293B)
+                    background = com.example.gemini.theme.AppColors.fill,
+                    color = com.example.gemini.theme.AppColors.onBackground
                 )
             )
             builder.append(" $content ")
@@ -3053,7 +2846,9 @@ private fun parseErrorPayloadToBlock(raw: String): MarkdownBlock.AgentError {
             val errorCode = json["errorCode"]?.jsonPrimitive?.intOrNull
             val errorId = json["errorId"]?.jsonPrimitive?.content ?: ""
             val rawJson = json["rawJson"]?.jsonPrimitive?.content ?: ""
+            val action = json["action"]?.jsonPrimitive?.content
             return MarkdownBlock.AgentError(
+                action = action,
                 title = title,
                 userMessage = userMessage,
                 shortError = shortError,
@@ -3333,8 +3128,14 @@ fun parseMarkdownBlocks(
             }
             if (lang.equals("math", ignoreCase = true) || lang.equals("latex", ignoreCase = true) || lang.equals("katex", ignoreCase = true)) {
                 result.add(MarkdownBlock.Math(latex = codeLines.joinToString("\n"), isDisplay = true))
+            } else if (lang.equals(MemoryBlocks.LANG, ignoreCase = true)) {
+                // Agent memory: the bridge saves it, the chat shows a chip
+                result.add(MarkdownBlock.MemoryChip(body = codeLines.joinToString("\n"), complete = i < lines.size))
             } else if (lang.equals("mermaid", ignoreCase = true)) {
                 result.add(MarkdownBlock.Mermaid(code = codeLines.joinToString("\n").trim()))
+            } else if (StemKind.fromLang(lang) != null && i < lines.size) {
+                // only once the closing ``` arrived: a block still streaming in stays code (no TeX run per token)
+                result.add(MarkdownBlock.Stem(kind = StemKind.fromLang(lang)!!, code = codeLines.joinToString("\n").trim()))
             } else if (lang.equals("interactive_ui", ignoreCase = true) || lang.equals("interactive_app", ignoreCase = true) || lang.equals("html_app", ignoreCase = true) || lang.equals("canvas_app", ignoreCase = true) || lang.equals("widget", ignoreCase = true) || lang.equals("ui", ignoreCase = true) || lang.equals("mini_app", ignoreCase = true)) {
                 result.add(MarkdownBlock.InteractiveUi(htmlCode = codeLines.joinToString("\n").trim()))
             } else {
@@ -3406,8 +3207,9 @@ fun parseMarkdownBlocks(
             continue
         }
 
-        // 5a-2. Video files: ![alt](path.mp4) or [alt](path.mp4)
-        val videoMatch = Regex("^\\s*!?\\[(.*?)\\]\\(([^\\s)]+\\.(?:mp4|webm|mov|m4v|3gp)(?:\\?[^\\s)]*)?)\\)\\s*$", RegexOption.IGNORE_CASE).find(line)
+        // 5a-2. Video files: ![alt](path.mp4) plays; a link [alt](path.mp4) stays a link (models often write both).
+        // .m3u8 = an HLS stream (e.g. a ClipPolish preview that plays while it renders); Android's player streams it.
+        val videoMatch = Regex("^\\s*!\\[(.*?)\\]\\(([^\\s)]+\\.(?:mp4|webm|mov|m4v|3gp|m3u8)(?:\\?[^\\s)]*)?)\\)\\s*$", RegexOption.IGNORE_CASE).find(line)
         if (videoMatch != null) {
             result.add(MarkdownBlock.Video(alt = videoMatch.groupValues[1], url = videoMatch.groupValues[2]))
             i++
@@ -3436,21 +3238,13 @@ fun parseMarkdownBlocks(
             continue
         }
 
-        // 5b. Standalone file or image links: [alt](path.jpg/png) or ![alt](path.jpg)
-        val linkImgMatch = Regex("^\\s*!?\\[(.*?)\\]\\(([^\\s)]+\\.(?:png|jpe?g|webp|gif|svg)(?:\\?[^\\s)]*)?)\\)\\s*$", RegexOption.IGNORE_CASE).find(line)
+        // 5b. Standalone image markdown with a plain path: ![alt](path.jpg). A link [alt](path.jpg) stays a link: models
+        // often write the image and a link to the same file, which would show the picture twice
+        val linkImgMatch = Regex("^\\s*!\\[(.*?)\\]\\(([^\\s)]+\\.(?:png|jpe?g|webp|gif|svg)(?:\\?[^\\s)]*)?)\\)\\s*$", RegexOption.IGNORE_CASE).find(line)
         if (linkImgMatch != null) {
             val alt = linkImgMatch.groupValues[1]
             val url = linkImgMatch.groupValues[2]
             result.add(MarkdownBlock.Image(alt = alt, url = url))
-            i++
-            continue
-        }
-
-        // 5c. Bare image URLs on a single line
-        val bareImageMatch = Regex("^\\s*((?:https?://|file://)\\S+\\.(?:png|jpe?g|webp|gif|svg)(?:\\?\\S*)?)\\s*$", RegexOption.IGNORE_CASE).find(line)
-        if (bareImageMatch != null) {
-            val url = bareImageMatch.groupValues[1]
-            result.add(MarkdownBlock.Image(alt = "", url = url))
             i++
             continue
         }

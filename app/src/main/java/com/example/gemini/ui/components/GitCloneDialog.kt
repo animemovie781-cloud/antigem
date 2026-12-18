@@ -2,6 +2,7 @@ package com.example.gemini.ui.components
 
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -52,11 +53,23 @@ private fun repoNameOf(url: String): String =
 @Composable
 fun GitCloneDialog(
     onCloned: (ProjectItem) -> Unit,
-    onDismiss: () -> Unit
+    onDismiss: () -> Unit,
+    initialUrl: String = ""
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    var repoUrl by remember { mutableStateOf("") }
+    var repoUrl by remember { mutableStateOf(initialUrl) }
+    // Signed in to GitHub (Settings → GitHub): private repositories clone too, and can be picked from a list
+    val githubAvailable = LocalEnvironmentManager.isTermuxPackage(context)
+    val github by com.example.gemini.data.github.GitHubManager.state.collectAsState()
+    val githubSignedIn = githubAvailable && github.signedIn
+    var showRepoPicker by remember { mutableStateOf(false) }
+    LaunchedEffect(Unit) {
+        if (githubAvailable) {
+            com.example.gemini.data.github.GitHubManager.init(context)
+            com.example.gemini.data.github.GitHubManager.refreshIfStale()
+        }
+    }
     var projectName by remember { mutableStateOf("") }
     var started by remember { mutableStateOf(false) }
     val logs = remember { mutableStateListOf<String>() }
@@ -93,16 +106,24 @@ fun GitCloneDialog(
             logs.add("⚡ Initializing git clone...")
             var clonedPath: String? = null
             val args = listOf(trimmedUrl) + listOfNotNull(projectName.trim().takeIf { it.isNotEmpty() })
-            val result = LocalEnvironmentManager.executeScriptLive(
-                context = context,
-                scriptName = "git_clone",
-                args = args
-            ) { line ->
+            val startedAt = System.currentTimeMillis()
+            // Remote mode: the repository is cloned by the bridge on the server, not by a script on the phone
+            val runClone: suspend ((String) -> Unit) -> Pair<Int, Long> = { sink ->
+                if (com.example.gemini.data.preferences.AuthPreferences.currentRemoteMode) {
+                    val code = com.example.gemini.data.remote.AgyBridgeService.instance
+                        .cloneRepository(trimmedUrl, projectName.trim(), onLine = sink)
+                    code to (System.currentTimeMillis() - startedAt)
+                } else {
+                    val r = LocalEnvironmentManager.executeScriptLive(context = context, scriptName = "git_clone", args = args) { sink(it) }
+                    r.exitCode to r.durationMs
+                }
+            }
+            val (resultExit, resultDuration) = runClone { line ->
                 if (line.startsWith(CLONED_PATH_MARKER)) {
                     clonedPath = line.removePrefix(CLONED_PATH_MARKER).trim()
-                    return@executeScriptLive
+                    return@runClone
                 }
-                if (line.isBlank()) return@executeScriptLive
+                if (line.isBlank() || line.startsWith("ANTIGEM_EXIT=")) return@runClone
                 // git redraws its progress ("Receiving objects:  45% (450/1000)"): keep one line per phase
                 val phase = line.substringBefore(':', "")
                 val prevPhase = logs.lastOrNull()?.substringBefore(':', "")
@@ -112,11 +133,11 @@ fun GitCloneDialog(
                     logs.add(line)
                 }
             }
-            exitCode = result.exitCode
-            durationMs = result.durationMs
+            exitCode = resultExit
+            durationMs = resultDuration
             isRunning = false
             val path = clonedPath
-            if (result.exitCode == 0 && path != null) {
+            if (resultExit == 0 && path != null) {
                 delay(800) // let the success line be seen before the chat comes back
                 onCloned(ProjectItem(File(path).name, path))
             }
@@ -183,7 +204,8 @@ fun GitCloneDialog(
                             )
                             Text(
                                 text = when {
-                                    !started -> "Public repositories only, cloned into your home folder"
+                                    !started -> if (githubSignedIn) "Public and your GitHub repositories, cloned into your home folder"
+                                        else "Public repositories only, cloned into your home folder"
                                     isRunning -> "Cloning..."
                                     exitCode == 0 -> "Cloned in ${(durationMs / 1000.0)}s, opening project..."
                                     else -> "Clone failed (Exit: $exitCode)"
@@ -216,12 +238,26 @@ fun GitCloneDialog(
                         singleLine = true,
                         isError = trimmedUrl.isNotEmpty() && !urlValid,
                         supportingText = if (trimmedUrl.isNotEmpty() && !urlValid) {
-                            { Text("Paste a public https:// repository URL") }
+                            { Text(if (githubSignedIn) "Paste an https:// repository URL" else "Paste a public https:// repository URL") }
                         } else null,
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri, imeAction = ImeAction.Next),
                         shape = RoundedCornerShape(12.dp),
                         modifier = Modifier.fillMaxWidth()
                     )
+                    if (githubSignedIn) {
+                        TextButton(onClick = {
+                            showRepoPicker = !showRepoPicker
+                            if (showRepoPicker && !github.reposLoaded) com.example.gemini.data.github.GitHubManager.loadRepos()
+                        }, contentPadding = PaddingValues(horizontal = 4.dp)) {
+                            Text(if (showRepoPicker) "Hide my GitHub repositories" else "Choose from my GitHub repositories", fontSize = 12.5.sp)
+                        }
+                        if (showRepoPicker) {
+                            GitHubRepoPicker(github) { url ->
+                                repoUrl = url
+                                showRepoPicker = false
+                            }
+                        }
+                    }
                     Spacer(modifier = Modifier.height(10.dp))
                     OutlinedTextField(
                         value = projectName,
@@ -258,8 +294,8 @@ fun GitCloneDialog(
                     // Terminal output container
                     Surface(
                         shape = RoundedCornerShape(10.dp),
-                        color = Color(0xFF090D16),
-                        border = BorderStroke(1.dp, Color(0xFF1E293B)),
+                        color = com.example.gemini.theme.AppColors.terminalBg,
+                        border = BorderStroke(1.dp, com.example.gemini.theme.AppColors.editorBorder),
                         modifier = Modifier
                             .fillMaxWidth()
                             .weight(1f)
@@ -273,11 +309,11 @@ fun GitCloneDialog(
                             items(logs) { line ->
                                 val cleanLine = line.replace(Regex("\u001B\\[[;\\d]*m"), "")
                                 val lineColor = when {
-                                    cleanLine.startsWith("❌") || cleanLine.startsWith("fatal:") || cleanLine.startsWith("error:") -> Color(0xFFFF5252)
-                                    cleanLine.startsWith("✅") -> Color(0xFF4CAF50)
-                                    cleanLine.startsWith("⚠️") || cleanLine.startsWith("warning:") -> Color(0xFFFFB74D)
-                                    cleanLine.startsWith("=") || cleanLine.startsWith("[") -> Color(0xFF64B5F6)
-                                    else -> Color(0xFFE2E8F0)
+                                    cleanLine.startsWith("❌") || cleanLine.startsWith("fatal:") || cleanLine.startsWith("error:") -> com.example.gemini.theme.AppColors.danger
+                                    cleanLine.startsWith("✅") -> com.example.gemini.theme.AppColors.success
+                                    cleanLine.startsWith("⚠️") || cleanLine.startsWith("warning:") -> com.example.gemini.theme.AppColors.warning
+                                    cleanLine.startsWith("=") || cleanLine.startsWith("[") -> com.example.gemini.theme.AppColors.info
+                                    else -> com.example.gemini.theme.AppColors.editorText
                                 }
                                 Text(
                                     text = cleanLine,
@@ -305,7 +341,7 @@ fun GitCloneDialog(
                                     logs.add("🛑 Clone cancelled by user.")
                                 },
                                 shape = RoundedCornerShape(8.dp),
-                                colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFE11D48))
+                                colors = ButtonDefaults.buttonColors(containerColor = com.example.gemini.theme.AppColors.danger)
                             ) {
                                 Icon(Icons.Default.Stop, contentDescription = null, modifier = Modifier.size(16.dp))
                                 Spacer(modifier = Modifier.width(6.dp))
@@ -325,6 +361,63 @@ fun GitCloneDialog(
                                 colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.primary)
                             ) {
                                 Text("Close", fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/** The signed-in GitHub account's repositories (Settings → GitHub), searchable; picking one gives its clone URL. */
+@Composable
+private fun GitHubRepoPicker(github: com.example.gemini.data.github.GitHubManager.State, onPick: (String) -> Unit) {
+    var query by remember { mutableStateOf("") }
+    val q = query.trim()
+    val matches = remember(github.repos, q) {
+        github.repos.filter { q.isEmpty() || it.fullName.contains(q, true) || it.description?.contains(q, true) == true }.take(100)
+    }
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        OutlinedTextField(
+            value = query, onValueChange = { query = it }, singleLine = true,
+            placeholder = { Text("Search repositories") },
+            shape = RoundedCornerShape(12.dp), modifier = Modifier.fillMaxWidth()
+        )
+        when {
+            github.reposLoading && github.repos.isEmpty() -> Row(verticalAlignment = Alignment.CenterVertically) {
+                CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
+                Spacer(Modifier.width(8.dp))
+                Text("Loading your repositories…", fontSize = 12.sp)
+            }
+            github.reposError != null && github.repos.isEmpty() ->
+                Text(github.reposError, fontSize = 12.sp, color = com.example.gemini.theme.AppColors.danger)
+            matches.isEmpty() -> Text(if (q.isEmpty()) "No repositories." else "No repository matches \"$q\".", fontSize = 12.sp)
+        }
+        if (matches.isNotEmpty()) {
+            Surface(
+                shape = RoundedCornerShape(10.dp),
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.onSurface.copy(alpha = 0.1f)),
+                modifier = Modifier.fillMaxWidth().heightIn(max = 220.dp)
+            ) {
+                LazyColumn {
+                    items(matches, key = { it.fullName }) { repo ->
+                        Column(
+                            Modifier.fillMaxWidth()
+                                .clickable { onPick(repo.cloneUrl) }
+                                .padding(horizontal = 12.dp, vertical = 8.dp)
+                        ) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Text(repo.fullName, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, maxLines = 1,
+                                    overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
+                                if (repo.isPrivate) {
+                                    Spacer(Modifier.width(6.dp))
+                                    Text("Private", fontSize = 10.sp, fontWeight = FontWeight.Bold, color = com.example.gemini.theme.AppColors.warning)
+                                }
+                            }
+                            repo.description?.let {
+                                Text(it, fontSize = 11.5.sp, maxLines = 1, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant)
                             }
                         }
                     }

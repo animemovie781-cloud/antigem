@@ -24,6 +24,10 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.text.input.TextFieldLineLimits
+import androidx.compose.foundation.text.input.TextFieldState
+import androidx.compose.foundation.text.input.clearText
+import androidx.compose.foundation.text.input.setTextAndPlaceCursorAtEnd
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.InsertDriveFile
 import androidx.compose.material.icons.filled.ArrowUpward
@@ -35,6 +39,7 @@ import androidx.compose.material.icons.outlined.Add
 import androidx.compose.material.icons.outlined.AutoAwesome
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.rounded.GraphicEq
+import androidx.compose.material.icons.rounded.HeadsetMic
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -52,12 +57,10 @@ import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import android.net.Uri
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
-import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
-import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -116,7 +119,7 @@ fun LiveAudioWaveform(
     amplitudes: List<Float>,
     isPaused: Boolean,
     modifier: Modifier = Modifier,
-    barColor: Color = Color(0xFFE53935)
+    barColor: Color = com.example.gemini.theme.AppColors.danger
 ) {
     Canvas(modifier = modifier) {
         val count = amplitudes.size.coerceAtLeast(1)
@@ -153,8 +156,8 @@ fun ChatInputBar(
     selectedModel: AiModel,
     quota: ModelQuota?,
     thinkingPreference: ThinkingPreference,
-    textFieldValue: TextFieldValue,
-    onTextFieldValueChange: (TextFieldValue) -> Unit,
+    /** The typed text; the keyboard edits it directly, so typing never waits on the screen redrawing. */
+    textFieldState: TextFieldState,
     onOpenModelSelector: () -> Unit,
     onOpenThinkingSelector: () -> Unit,
     isStreaming: Boolean,
@@ -163,6 +166,8 @@ fun ChatInputBar(
     onStopStreaming: () -> Unit,
     attachments: List<ChatAttachment> = emptyList(),
     isUploadingAttachment: Boolean = false,
+    /** Files being copied to the agent's machine: attachment id → 0..1. */
+    attachmentProgress: Map<String, Float> = emptyMap(),
     onRemoveAttachment: (String) -> Unit = {},
     onAddAttachment: (ChatAttachment) -> Unit = {},
     onAttachClick: () -> Unit = {},
@@ -176,7 +181,17 @@ fun ChatInputBar(
     offlineMessage: String = "Server is offline. Start the server to send messages.",
     /** The agent cannot read audio (Claude): the mic records and transcribes to text instead of attaching a file. */
     voiceNotesAsText: Boolean = false,
+    /** The agent has no voice input (OpenCode): no dictation or voice-note buttons; Send stays in their place. */
+    voiceEnabled: Boolean = true,
     focusRequester: FocusRequester = remember { FocusRequester() },
+    /** Messages sent while the agent was working, waiting to be delivered (card above the box). */
+    queuedMessages: List<com.example.gemini.domain.model.QueuedMessage> = emptyList(),
+    onSendQueuedNow: (String) -> Unit = {},
+    onDeleteQueued: (String) -> Unit = {},
+    /** Antigravity chats: start a live voice call with the agent (null = no call button). */
+    onStartVoiceCall: (() -> Unit)? = null,
+    /** A voice call is running (the call button lights up and opens it). */
+    voiceCallActive: Boolean = false,
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -392,15 +407,15 @@ fun ChatInputBar(
             return
         }
 
-        baseTextBeforeDictation = textFieldValue.text
+        baseTextBeforeDictation = textFieldState.text.toString()
         isLiveDictating = true
         isDictationPaused = false
         recordMode = AudioRecordMode.LIVE_DICTATION
 
-        val selStart = textFieldValue.selection.start.coerceIn(0, textFieldValue.text.length)
-        val selEnd = textFieldValue.selection.end.coerceIn(0, textFieldValue.text.length)
-        val pre = textFieldValue.text.substring(0, selStart)
-        val post = textFieldValue.text.substring(selEnd)
+        val selStart = textFieldState.selection.start.coerceIn(0, textFieldState.text.length)
+        val selEnd = textFieldState.selection.end.coerceIn(0, textFieldState.text.length)
+        val pre = textFieldState.text.substring(0, selStart)
+        val post = textFieldState.text.substring(selEnd)
 
         sm.startTranscriptionSession(
             scope = coroutineScope,
@@ -410,12 +425,12 @@ fun ChatInputBar(
             onPartialText = { partial ->
                 val sep = if (baseTextBeforeDictation.isNotBlank() && !baseTextBeforeDictation.endsWith(" ")) " " else ""
                 val combined = baseTextBeforeDictation + sep + partial
-                onTextFieldValueChange(TextFieldValue(combined, selection = TextRange(combined.length)))
+                textFieldState.setTextAndPlaceCursorAtEnd(combined)
             },
             onFinalText = { finalText ->
                 val sep = if (baseTextBeforeDictation.isNotBlank() && !baseTextBeforeDictation.endsWith(" ")) " " else ""
                 val combined = baseTextBeforeDictation + sep + finalText
-                onTextFieldValueChange(TextFieldValue(combined, selection = TextRange(combined.length)))
+                textFieldState.setTextAndPlaceCursorAtEnd(combined)
                 baseTextBeforeDictation = combined
             },
             onError = { err ->
@@ -433,7 +448,7 @@ fun ChatInputBar(
             if (finalText.isNotBlank()) {
                 val sep = if (baseTextBeforeDictation.isNotBlank() && !baseTextBeforeDictation.endsWith(" ")) " " else ""
                 val combined = baseTextBeforeDictation + sep + finalText
-                onTextFieldValueChange(TextFieldValue(combined, selection = TextRange(combined.length)))
+                textFieldState.setTextAndPlaceCursorAtEnd(combined)
             }
         }
         isLiveDictating = false
@@ -459,7 +474,7 @@ fun ChatInputBar(
             return
         }
 
-        baseTextBeforeDictation = textFieldValue.text
+        baseTextBeforeDictation = textFieldState.text.toString()
         recordMode = AudioRecordMode.TRANSCRIBE
         isRecordingAudio = true
         isRecordingPaused = false
@@ -476,10 +491,10 @@ fun ChatInputBar(
             }
         }
 
-        val selStart = textFieldValue.selection.start.coerceIn(0, textFieldValue.text.length)
-        val selEnd = textFieldValue.selection.end.coerceIn(0, textFieldValue.text.length)
-        val pre = textFieldValue.text.substring(0, selStart)
-        val post = textFieldValue.text.substring(selEnd)
+        val selStart = textFieldState.selection.start.coerceIn(0, textFieldState.text.length)
+        val selEnd = textFieldState.selection.end.coerceIn(0, textFieldState.text.length)
+        val pre = textFieldState.text.substring(0, selStart)
+        val post = textFieldState.text.substring(selEnd)
 
         sm.startTranscriptionSession(
             scope = coroutineScope,
@@ -490,7 +505,7 @@ fun ChatInputBar(
             onFinalText = { finalText ->
                 val sep = if (baseTextBeforeDictation.isNotBlank() && !baseTextBeforeDictation.endsWith(" ")) " " else ""
                 val combined = baseTextBeforeDictation + sep + finalText
-                onTextFieldValueChange(TextFieldValue(combined, selection = TextRange(combined.length)))
+                textFieldState.setTextAndPlaceCursorAtEnd(combined)
             },
             onError = { err ->
                 Toast.makeText(context, "Transcribe: $err", Toast.LENGTH_SHORT).show()
@@ -511,13 +526,13 @@ fun ChatInputBar(
                     val cur = baseTextBeforeDictation
                     val sep = if (cur.isNotBlank() && !cur.endsWith(" ")) " " else ""
                     val combined = cur + sep + finalText
-                    onTextFieldValueChange(TextFieldValue(combined, selection = TextRange(combined.length)))
+                    textFieldState.setTextAndPlaceCursorAtEnd(combined)
                     if (andSend) {
                         if (!isAuth) {
                             Toast.makeText(context, "Please sign in first to send messages.", Toast.LENGTH_SHORT).show()
                         } else {
                             onSendMessage(combined.trim())
-                            onTextFieldValueChange(TextFieldValue(""))
+                            textFieldState.clearText()
                         }
                     }
                 } else {
@@ -565,9 +580,9 @@ fun ChatInputBar(
                     onAddAttachment(att)
                 } else {
                     onAddAttachment(att)
-                    val trimmed = textFieldValue.text.trim()
+                    val trimmed = textFieldState.text.toString().trim()
                     onSendMessage(trimmed)
-                    onTextFieldValueChange(TextFieldValue(""))
+                    textFieldState.clearText()
                 }
             } else {
                 onAddAttachment(att)
@@ -575,7 +590,11 @@ fun ChatInputBar(
         }
     }
 
-    val canSend = textFieldValue.text.trim().isNotEmpty() || attachments.isNotEmpty()
+    // derived, so the bar redraws only when the box turns empty / non-empty, not on every key press
+    val hasText by remember(textFieldState) { derivedStateOf { textFieldState.text.isNotBlank() } }
+    val canSend = hasText || attachments.isNotEmpty()
+    // attachments still being prepared or copied must be ready first (they go with the message)
+    val attachmentsBusy = isUploadingAttachment || attachmentProgress.isNotEmpty()
     val familyColor = if (selectedModel.family == ModelFamily.CLAUDE) ClaudeTerracotta else GeminiBlue
     val fileLinkHandler = LocalFileLinkHandler.current
     var previewImageUrl by remember { mutableStateOf<String?>(null) }
@@ -597,11 +616,18 @@ fun ChatInputBar(
                 .fillMaxWidth()
                 .padding(horizontal = 14.dp, vertical = 6.dp)
         ) {
+            QueuedMessagesCard(
+                messages = queuedMessages,
+                onSendNow = onSendQueuedNow,
+                onDelete = onDeleteQueued,
+                modifier = Modifier.padding(bottom = 6.dp)
+            )
+
             // Claude-style unified rounded input card
             Surface(
                 modifier = Modifier.fillMaxWidth(),
                 shape = RoundedCornerShape(24.dp),
-                color = if (isDark) Color(0xFF21211E) else Color.White,
+                color = com.example.gemini.theme.AppColors.card,
                 border = BorderStroke(
                     1.dp,
                     if (isDark) Color.White.copy(alpha = 0.08f) else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.12f)
@@ -631,8 +657,8 @@ fun ChatInputBar(
                                 .size(9.dp)
                                 .clip(CircleShape)
                                 .background(
-                                    if (isRecordingPaused) Color(0xFFFFA000)
-                                    else Color(0xFFE53935).copy(alpha = pulseAlpha)
+                                    if (isRecordingPaused) com.example.gemini.theme.AppColors.warning
+                                    else com.example.gemini.theme.AppColors.danger.copy(alpha = pulseAlpha)
                                 )
                         )
 
@@ -644,7 +670,7 @@ fun ChatInputBar(
                             fontSize = 13.sp,
                             fontWeight = FontWeight.Bold,
                             fontFamily = FontFamily.Monospace,
-                            color = if (isRecordingPaused) Color(0xFFFFA000) else MaterialTheme.colorScheme.onSurface
+                            color = if (isRecordingPaused) com.example.gemini.theme.AppColors.warning else MaterialTheme.colorScheme.onSurface
                         )
 
                         if (recordMode == AudioRecordMode.TRANSCRIBE) {
@@ -684,7 +710,7 @@ fun ChatInputBar(
                                 .weight(1f)
                                 .height(26.dp)
                                 .padding(horizontal = 4.dp),
-                            barColor = if (isRecordingPaused) Color(0xFFFFA000) else Color(0xFFE53935)
+                            barColor = if (isRecordingPaused) com.example.gemini.theme.AppColors.warning else com.example.gemini.theme.AppColors.danger
                         )
 
                         Spacer(modifier = Modifier.width(4.dp))
@@ -693,15 +719,15 @@ fun ChatInputBar(
                         Surface(
                             onClick = { togglePauseAudioRecording() },
                             shape = CircleShape,
-                            color = if (isRecordingPaused) Color(0xFFFFA000).copy(alpha = 0.15f) else MaterialTheme.colorScheme.background,
-                            border = BorderStroke(1.dp, if (isRecordingPaused) Color(0xFFFFA000) else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.15f)),
+                            color = if (isRecordingPaused) com.example.gemini.theme.AppColors.warning.copy(alpha = 0.15f) else MaterialTheme.colorScheme.background,
+                            border = BorderStroke(1.dp, if (isRecordingPaused) com.example.gemini.theme.AppColors.warning else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.15f)),
                             modifier = Modifier.size(34.dp)
                         ) {
                             Box(contentAlignment = Alignment.Center) {
                                 Icon(
                                     imageVector = if (isRecordingPaused) Icons.Default.PlayArrow else Icons.Default.Pause,
                                     contentDescription = if (isRecordingPaused) "Resume" else "Pause",
-                                    tint = if (isRecordingPaused) Color(0xFFFFA000) else MaterialTheme.colorScheme.onSurface,
+                                    tint = if (isRecordingPaused) com.example.gemini.theme.AppColors.warning else MaterialTheme.colorScheme.onSurface,
                                     modifier = Modifier.size(17.dp)
                                 )
                             }
@@ -771,10 +797,10 @@ fun ChatInputBar(
                         if (isLiveDictating) {
                             Surface(
                                 shape = RoundedCornerShape(10.dp),
-                                color = if (isDictationPaused) Color(0xFFFFA000).copy(alpha = 0.12f) else GeminiBlue.copy(alpha = 0.12f),
+                                color = if (isDictationPaused) com.example.gemini.theme.AppColors.warning.copy(alpha = 0.12f) else GeminiBlue.copy(alpha = 0.12f),
                                 border = BorderStroke(
                                     1.dp,
-                                    if (isDictationPaused) Color(0xFFFFA000).copy(alpha = 0.4f) else GeminiBlue.copy(alpha = 0.4f)
+                                    if (isDictationPaused) com.example.gemini.theme.AppColors.warning.copy(alpha = 0.4f) else GeminiBlue.copy(alpha = 0.4f)
                                 ),
                                 modifier = Modifier
                                     .fillMaxWidth()
@@ -788,7 +814,7 @@ fun ChatInputBar(
                                         modifier = Modifier
                                             .size(8.dp)
                                             .clip(CircleShape)
-                                            .background(if (isDictationPaused) Color(0xFFFFA000) else Color(0xFFE53935))
+                                            .background(if (isDictationPaused) com.example.gemini.theme.AppColors.warning else com.example.gemini.theme.AppColors.danger)
                                     )
                                     Spacer(modifier = Modifier.width(8.dp))
                                     Text(
@@ -811,14 +837,14 @@ fun ChatInputBar(
                                             }
                                         },
                                         shape = CircleShape,
-                                        color = if (isDictationPaused) Color(0xFFFFA000).copy(alpha = 0.18f) else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.08f),
+                                        color = if (isDictationPaused) com.example.gemini.theme.AppColors.warning.copy(alpha = 0.18f) else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.08f),
                                         modifier = Modifier.size(26.dp)
                                     ) {
                                         Box(contentAlignment = Alignment.Center) {
                                             Icon(
                                                 imageVector = if (isDictationPaused) Icons.Default.PlayArrow else Icons.Default.Pause,
                                                 contentDescription = if (isDictationPaused) "Resume" else "Pause",
-                                                tint = if (isDictationPaused) Color(0xFFFFA000) else MaterialTheme.colorScheme.onSurfaceVariant,
+                                                tint = if (isDictationPaused) com.example.gemini.theme.AppColors.warning else MaterialTheme.colorScheme.onSurfaceVariant,
                                                 modifier = Modifier.size(15.dp)
                                             )
                                         }
@@ -830,14 +856,14 @@ fun ChatInputBar(
                                     Surface(
                                         onClick = { stopLiveDictation() },
                                         shape = CircleShape,
-                                        color = Color(0xFFE53935).copy(alpha = 0.12f),
+                                        color = com.example.gemini.theme.AppColors.danger.copy(alpha = 0.12f),
                                         modifier = Modifier.size(26.dp)
                                     ) {
                                         Box(contentAlignment = Alignment.Center) {
                                             Icon(
                                                 imageVector = Icons.Default.Stop,
                                                 contentDescription = "Stop",
-                                                tint = Color(0xFFE53935),
+                                                tint = com.example.gemini.theme.AppColors.danger,
                                                 modifier = Modifier.size(15.dp)
                                             )
                                         }
@@ -878,8 +904,7 @@ fun ChatInputBar(
 
                         // 1. Text Field Area on Top
                         TextField(
-                        value = textFieldValue,
-                        onValueChange = onTextFieldValueChange,
+                        state = textFieldState,
                         placeholder = {
                             Text(
                                 text = "Reply to ${selectedModel.displayName.split(" ").firstOrNull() ?: "Gemini"}...",
@@ -905,7 +930,7 @@ fun ChatInputBar(
                             fontSize = 15.sp,
                             lineHeight = 21.sp
                         ),
-                        maxLines = 6,
+                        lineLimits = TextFieldLineLimits.MultiLine(maxHeightInLines = 6),
                         keyboardOptions = KeyboardOptions(imeAction = ImeAction.Default)
                     )
 
@@ -936,7 +961,7 @@ fun ChatInputBar(
                                         )
                                         Spacer(modifier = Modifier.width(6.dp))
                                         Text(
-                                            text = "Uploading attachment...",
+                                            text = "Preparing attachment…",
                                             fontSize = 11.5.sp,
                                             color = MaterialTheme.colorScheme.onSurfaceVariant
                                         )
@@ -945,9 +970,13 @@ fun ChatInputBar(
                             }
 
                             for (att in attachments) {
-                                val isImg = att.isImage || att.name.endsWith(".jpg", true) || att.name.endsWith(".png", true) ||
+                                // an image sent only by path (too big to shrink, TIFF, …) shows as a file
+                                val isImg = !(att.reference && att.base64.isNullOrBlank()) && (
+                                    att.isImage || att.name.endsWith(".jpg", true) || att.name.endsWith(".png", true) ||
                                         att.name.endsWith(".jpeg", true) || att.name.endsWith(".webp", true) ||
                                         att.name.endsWith(".gif", true) || att.mimeType?.startsWith("image/") == true
+                                )
+                                val copyProgress = attachmentProgress[att.id]
 
                                 val imgSource = remember(att) {
                                     when {
@@ -970,6 +999,12 @@ fun ChatInputBar(
                                         Row(
                                             modifier = Modifier
                                                 .clickable {
+                                                    if (att.reference && !isImg) {
+                                                        // a file on the agent's machine: opened like any file link (encoded, the handler decodes);
+                                                        // still copying: nothing to open yet
+                                                        if (att.path.isNotBlank()) fileLinkHandler.onOpenFile(java.net.URLEncoder.encode(att.path, "UTF-8"))
+                                                        return@clickable
+                                                    }
                                                     val ext = (att.name.ifBlank { att.path }).substringAfterLast('.', "").lowercase()
                                                     val isText = att.mimeType?.startsWith("text/") == true ||
                                                             att.mimeType?.contains("json") == true ||
@@ -1048,15 +1083,41 @@ fun ChatInputBar(
                                                 )
                                             }
                                             Spacer(modifier = Modifier.width(6.dp))
-                                            Text(
-                                                text = att.name,
-                                                fontSize = 12.sp,
-                                                fontWeight = FontWeight.Medium,
-                                                color = MaterialTheme.colorScheme.onSurface,
-                                                maxLines = 1,
-                                                overflow = TextOverflow.Ellipsis,
-                                                modifier = Modifier.widthIn(max = 130.dp)
-                                            )
+                                            Column(modifier = Modifier.widthIn(max = 130.dp)) {
+                                                Text(
+                                                    text = att.name,
+                                                    fontSize = 12.sp,
+                                                    fontWeight = FontWeight.Medium,
+                                                    color = MaterialTheme.colorScheme.onSurface,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis
+                                                )
+                                                // a file sent by path: its size, or how far its copy to the agent's machine is
+                                                if (copyProgress != null) {
+                                                    Text(
+                                                        text = "Copying ${(copyProgress * 100).toInt()}%",
+                                                        fontSize = 10.5.sp,
+                                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                        maxLines = 1
+                                                    )
+                                                    LinearProgressIndicator(
+                                                        progress = { copyProgress },
+                                                        modifier = Modifier
+                                                            .width(110.dp)
+                                                            .padding(top = 2.dp)
+                                                            .height(3.dp)
+                                                            .clip(RoundedCornerShape(2.dp)),
+                                                        color = ClaudeTerracotta
+                                                    )
+                                                } else if (att.reference && att.size > 0) {
+                                                    Text(
+                                                        text = com.example.gemini.data.files.FileKinds.formatSize(att.size),
+                                                        fontSize = 10.5.sp,
+                                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                        maxLines = 1
+                                                    )
+                                                }
+                                            }
                                         }
 
                                         Spacer(modifier = Modifier.width(2.dp))
@@ -1143,10 +1204,13 @@ fun ChatInputBar(
                                         modifier = Modifier.weight(1f, fill = false)
                                     )
 
-                                    val pct = quota?.percentage
-                                    if (pct != null) {
+                                    // 5h or 7d share left (picked in the model sheet; 7d when the model has no 5h limit)
+                                    val left = quota?.pillRemaining
+                                    val pctText = quota?.pillText
+                                    if (left != null && pctText != null) {
                                         Spacer(modifier = Modifier.width(4.dp))
-                                        val badgeColor = if (pct > 50) QuotaGreen else if (pct > 20) QuotaAmber else QuotaRed
+                                        // same colour as the model picker's meter for this limit
+                                        val badgeColor = com.example.gemini.ui.models.quotaLeftColor(left)
                                         Box(
                                             modifier = Modifier
                                                 .clip(RoundedCornerShape(6.dp))
@@ -1154,7 +1218,7 @@ fun ChatInputBar(
                                                 .padding(horizontal = 4.dp, vertical = 1.dp)
                                         ) {
                                             Text(
-                                                text = "$pct%",
+                                                text = if (quota?.pillIsWeekly == true) "7d $pctText" else pctText,
                                                 fontSize = 9.5.sp,
                                                 fontWeight = FontWeight.Bold,
                                                 color = badgeColor
@@ -1173,8 +1237,32 @@ fun ChatInputBar(
                             }
                         }
 
+                        // Live voice call with the agent (Antigravity voice mode); also while the agent works
+                        if (onStartVoiceCall != null && !isRecordingAudio && !isLiveDictating) {
+                            Surface(
+                                onClick = onStartVoiceCall,
+                                shape = CircleShape,
+                                color = if (voiceCallActive) GeminiBlue else MaterialTheme.colorScheme.background,
+                                border = BorderStroke(
+                                    1.dp,
+                                    if (voiceCallActive) GeminiBlue else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.08f)
+                                ),
+                                modifier = Modifier.size(34.dp)
+                            ) {
+                                Box(contentAlignment = Alignment.Center) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.HeadsetMic,
+                                        contentDescription = if (voiceCallActive) "Open voice call" else "Start voice call",
+                                        tint = if (voiceCallActive) Color.White else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.75f),
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                }
+                            }
+                            Spacer(modifier = Modifier.width(6.dp))
+                        }
+
                         // Dedicated Speech-to-Text Live Dictation Button (AGY Hub)
-                        if (!isStreaming && !isRecordingAudio) {
+                        if (voiceEnabled && !isStreaming && !isRecordingAudio) {
                             Surface(
                                 onClick = {
                                     if (isLiveDictating) {
@@ -1203,8 +1291,9 @@ fun ChatInputBar(
                             Spacer(modifier = Modifier.width(6.dp))
                         }
 
-                        // Action Button (Send / Stop / Voice Recorder)
-                        if (isStreaming) {
+                        // Action Button (Send / Stop / Voice Recorder). While the agent works, a typed message is
+                        // sent (it is queued, or injected by Claude); Stop shows when the box is empty.
+                        if (isStreaming && !canSend) {
                             Surface(
                                 onClick = onStopStreaming,
                                 shape = CircleShape,
@@ -1221,12 +1310,16 @@ fun ChatInputBar(
                                 }
                             }
                         } else if (canSend) {
-                            val sendBtnColor = if (!isAuth) Color(0xFF6B7280) else if (!isOnline) Color(0xFF6B7280) else if (isBackgroundActive) Color(0xFFFFB300) else ClaudeTerracotta
+                            val sendBtnColor = if (!isAuth) com.example.gemini.theme.AppColors.textSecondary else if (!isOnline) com.example.gemini.theme.AppColors.textSecondary else if (attachmentsBusy) com.example.gemini.theme.AppColors.textSecondary else if (isBackgroundActive) com.example.gemini.theme.AppColors.warning else ClaudeTerracotta
                             Surface(
                                 onClick = {
-                                    val trimmed = textFieldValue.text.trim()
+                                    val trimmed = textFieldState.text.toString().trim()
                                         if (!isAuth) {
                                             Toast.makeText(context, "Please sign in first to send messages.", Toast.LENGTH_SHORT).show()
+                                            return@Surface
+                                        }
+                                        if (attachmentsBusy) {
+                                            Toast.makeText(context, "Wait until the attachments are ready.", Toast.LENGTH_SHORT).show()
                                             return@Surface
                                         }
                                         if (!isOnline) {
@@ -1237,7 +1330,7 @@ fun ChatInputBar(
                                             stopLiveDictation()
                                         }
                                         onSendMessage(trimmed)
-                                        onTextFieldValueChange(TextFieldValue(""))
+                                        textFieldState.clearText()
                                 },
                                 shape = CircleShape,
                                 color = sendBtnColor,
@@ -1247,15 +1340,33 @@ fun ChatInputBar(
                                     Icon(
                                         imageVector = Icons.Default.ArrowUpward,
                                         contentDescription = "Send",
-                                        tint = if (isAuth && isOnline) (if (isBackgroundActive) Color(0xFF1E1E1E) else Color.White) else Color(0xFFD1D5DB),
+                                        tint = if (isAuth && isOnline) (if (isBackgroundActive) com.example.gemini.theme.AppColors.onBackground else Color.White) else com.example.gemini.theme.AppColors.textSecondary,
+                                        modifier = Modifier.size(19.dp)
+                                    )
+                                }
+                            }
+                        } else if (!voiceEnabled) {
+                            // no voice input for this agent: an inactive Send until something is typed
+                            Surface(
+                                onClick = {},
+                                enabled = false,
+                                shape = CircleShape,
+                                color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.08f),
+                                modifier = Modifier.size(36.dp)
+                            ) {
+                                Box(contentAlignment = Alignment.Center) {
+                                    Icon(
+                                        imageVector = Icons.Default.ArrowUpward,
+                                        contentDescription = "Send",
+                                        tint = com.example.gemini.theme.AppColors.textSecondary,
                                         modifier = Modifier.size(19.dp)
                                     )
                                 }
                             }
                         } else {
                             // Claude-style Microphone Voice Recorder Button
-                            val voiceBgColor = if (isDark) Color(0xFFEDEDED) else Color(0xFF1F1F1F)
-                            val voiceIconColor = if (isDark) Color(0xFF1B1B1B) else Color.White
+                            val voiceBgColor = com.example.gemini.theme.AppColors.onBackground
+                            val voiceIconColor = com.example.gemini.theme.AppColors.background
 
                             Surface(
                                 onClick = {

@@ -29,6 +29,8 @@ GetAvailableModels
 # Chat & Cascade Agent Execution
 StartCascade
 SendUserCascadeMessage
+SendAllQueuedMessages
+DeleteAgentMessage
 CancelCascadeInvocation
 CancelCascadeSteps
 StreamAgentStateUpdates
@@ -46,6 +48,7 @@ JetboxSubscribeToSummaries
 GetCascadeTrajectorySteps
 ForkConversation
 DeleteCascadeTrajectory
+UpdateConversationAnnotations
 RevertToCascadeStep
 GetTrajectoryFileDiffs
 GetCodeActionDiff
@@ -106,3 +109,9 @@ GetTranscription
 StreamAudioTranscription
 SendAudioChunk
 EndAudioSession
+ListProjects
+ListResourceProviders
+ListAvailableResources
+ListRemotePlugins
+DisconnectRemotePlugin
+FetchSandboxPort

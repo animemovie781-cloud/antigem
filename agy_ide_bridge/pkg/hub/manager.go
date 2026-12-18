@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -61,7 +62,16 @@ type HubManager struct {
 	processDone chan struct{}
 	monitorStop chan struct{}
 	recentLogs  []string
-	mu          sync.Mutex
+	// for the app's diagnostics after a failed call: when this hub process started, how the last one ended, and
+	// what a crash printed (kept apart from recentLogs, whose 50 lines a long goroutine dump would fill)
+	startedAt    time.Time
+	lastExitAt   time.Time
+	lastExitErr  string
+	crashLines   []string
+	crashCapture int
+	mu           sync.Mutex
+	// agyBinShadow mirrors AgyBinPath so the status endpoints never wait for mu
+	agyBinShadow atomic.Value
 }
 
 // FindAllAgyBinaries discovers all existing AGY binaries in candidate paths and PATH.
@@ -156,6 +166,22 @@ func ResolveAgyBinaryInteractive(customPath string, forceAuto bool) (string, err
 	return bins[choice-1], nil
 }
 
+// ExpandAgyPath turns a configured agy path (`~/...`, relative) into the absolute path the hub uses, whether or not
+// the file exists yet.
+func ExpandAgyPath(p string) string {
+	expanded := config.ExpandHome(strings.TrimSpace(p))
+	if abs, err := filepath.Abs(expanded); err == nil {
+		expanded = abs
+	}
+	return filepath.Clean(expanded)
+}
+
+// InstallerAgyPath is where Google's installer (antigravity.google/cli/install.sh) puts agy: ~/.local/bin/agy.
+func InstallerAgyPath() string {
+	home, _ := os.UserHomeDir()
+	return filepath.Join(home, ".local", "bin", "agy")
+}
+
 // ResolveAgyBinary is the default non-interactive fallback.
 func ResolveAgyBinary() string {
 	bins := FindAllAgyBinaries()
@@ -191,7 +217,7 @@ func NewHubManager(hubPort, workspaceDir, appDataDir, securityToken, agyBinPath 
 	if hubPort == "" {
 		hubPort = "1235"
 	}
-	return &HubManager{
+	m := &HubManager{
 		HubPort:       hubPort,
 		WorkspaceDir:  workspaceDir,
 		AppDataDir:    appDataDir,
@@ -201,6 +227,8 @@ func NewHubManager(hubPort, workspaceDir, appDataDir, securityToken, agyBinPath 
 		recentLogs:    make([]string, 0, 50),
 		monitorStop:   make(chan struct{}),
 	}
+	m.agyBinShadow.Store(agyBinPath)
+	return m
 }
 
 // isHubReady probes if port 1235 is active and accepting connections, logging probe details for debugging
@@ -364,6 +392,22 @@ func (m *HubManager) StartContinuousMonitor() {
 	}()
 }
 
+// GetAgyBin returns the agy binary the hub uses ("" if none was found yet).
+func (m *HubManager) GetAgyBin() string {
+	if v, ok := m.agyBinShadow.Load().(string); ok {
+		return v
+	}
+	return ""
+}
+
+// SetAgyBin sets the agy binary to use (for example right after it was installed).
+func (m *HubManager) SetAgyBin(path string) {
+	m.agyBinShadow.Store(path)
+	m.mu.Lock()
+	m.AgyBinPath = path
+	m.mu.Unlock()
+}
+
 // IsPortActive checks if the hub port is currently listening.
 func (m *HubManager) IsPortActive() bool {
 	return m.isHubReady()
@@ -403,6 +447,14 @@ func (m *HubManager) Start() error {
 	if m.AgyBinPath == "" {
 		err := fmt.Errorf("AGY executable binary not specified or found")
 		m.setStatusLocked(HubStatusError, err.Error())
+		m.mu.Unlock()
+		return err
+	}
+	// the app names the agy to use even before it is installed (Settings → Antigravity CLI → Install)
+	if fi, statErr := os.Stat(m.AgyBinPath); statErr != nil || fi.IsDir() {
+		err := fmt.Errorf("agy is not installed at %s (install it in the app: Settings → Antigravity CLI)", m.AgyBinPath)
+		m.setStatusLocked(HubStatusError, err.Error())
+		m.mu.Unlock()
 		return err
 	}
 
@@ -412,6 +464,7 @@ func (m *HubManager) Start() error {
 		if patchTarget == "" {
 			err := fmt.Errorf("AGY executable binary not found for security header patching")
 			m.setStatusLocked(HubStatusError, err.Error())
+			m.mu.Unlock()
 			return err
 		}
 		patchedHeader, elapsed, err := security.PatchAgyHeader(patchTarget, m.SecurityToken)
@@ -419,6 +472,7 @@ func (m *HubManager) Start() error {
 			errMsg := fmt.Sprintf("Security Error: Failed to patch AGY binary (%s): %v", patchTarget, err)
 			log.Printf("\033[1;31m[Security Fatal]\033[0m %s", errMsg)
 			m.setStatusLocked(HubStatusError, errMsg)
+			m.mu.Unlock()
 			return errors.New(errMsg)
 		}
 		log.Printf("\033[1;32m[Security]\033[0m In-place patched AGY binary (%s) in %v -> Active Header: %s", patchTarget, elapsed, patchedHeader)
@@ -439,6 +493,16 @@ func (m *HubManager) Start() error {
 	if wsDir != "" {
 		if fi, err := os.Stat(wsDir); err == nil && fi.IsDir() {
 			args = append(args, "--add-dir="+wsDir)
+		}
+	}
+	// files the app copied from the phone for its chats: readable even when outside-workspace access asks first
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		if uploads := filepath.Join(home, ".antigem", "uploads"); os.MkdirAll(uploads, 0o700) == nil {
+			args = append(args, "--add-dir="+uploads)
+		}
+		// Agent memory: memory files and past chats the agent reads when the app tells it about them
+		if mem := filepath.Join(home, ".antigem", "memory"); os.MkdirAll(mem, 0o700) == nil {
+			args = append(args, "--add-dir="+mem)
 		}
 	}
 
@@ -483,6 +547,7 @@ func (m *HubManager) Start() error {
 	m.cmd = cmd
 	m.isRunning = true
 	m.isExternal = false
+	m.startedAt = time.Now()
 	m.processDone = make(chan struct{})
 	doneChan := m.processDone
 	m.mu.Unlock()
@@ -518,6 +583,12 @@ func (m *HubManager) Start() error {
 		streamWg.Wait() // Ensure all remaining output is drained and processed
 		m.mu.Lock()
 		m.isRunning = false
+		m.lastExitAt = time.Now()
+		if err != nil {
+			m.lastExitErr = err.Error()
+		} else {
+			m.lastExitErr = "exited normally"
+		}
 		if err != nil {
 			m.setStatusLocked(HubStatusError, err.Error())
 		} else {
@@ -663,6 +734,19 @@ func (m *HubManager) handleHubLine(line string) {
 		m.recentLogs = m.recentLogs[1:]
 	}
 	m.recentLogs = append(m.recentLogs, line)
+	// a Go crash: its first lines say what happened (the goroutine dump after them can be thousands of lines)
+	if strings.HasPrefix(trimmed, "panic:") || strings.HasPrefix(trimmed, "fatal error:") ||
+		strings.HasPrefix(trimmed, "SIGSEGV") || strings.HasPrefix(trimmed, "SIGBUS") || strings.HasPrefix(trimmed, "SIGABRT") {
+		m.crashCapture = 30
+		m.crashLines = append(m.crashLines, "--- "+time.Now().Format("2006-01-02 15:04:05"))
+	}
+	if m.crashCapture > 0 {
+		m.crashCapture--
+		m.crashLines = append(m.crashLines, line)
+		if len(m.crashLines) > 120 {
+			m.crashLines = m.crashLines[len(m.crashLines)-120:]
+		}
+	}
 	m.mu.Unlock()
 
 	fmt.Printf("\r\033[K\033[90m[agy-hub]\033[0m %s\n", line)
@@ -676,6 +760,44 @@ func (m *HubManager) handleHubLine(line string) {
 			}
 		}
 	}
+}
+
+// Diagnostics is the hub process's state for the app's diagnostics (a failed voice call shows it): whether it runs,
+// when it started, how the previous process ended, what a crash printed and its last output lines.
+type Diagnostics struct {
+	Running      bool     `json:"running"`
+	External     bool     `json:"external"`
+	Status       string   `json:"status"`
+	LastError    string   `json:"last_error"`
+	StartedAtMs  int64    `json:"started_at_ms"`
+	LastExitAtMs int64    `json:"last_exit_at_ms"`
+	LastExitErr  string   `json:"last_exit_error"`
+	CrashLines   []string `json:"crash_lines"`
+	RecentOutput []string `json:"recent_output"`
+}
+
+func (m *HubManager) Diagnostics() Diagnostics {
+	m.mu.Lock()
+	d := Diagnostics{
+		Running:      m.isRunning,
+		External:     m.isExternal,
+		Status:       m.status,
+		LastError:    m.lastError,
+		LastExitErr:  m.lastExitErr,
+		CrashLines:   append([]string(nil), m.crashLines...),
+		RecentOutput: append([]string(nil), m.recentLogs...),
+	}
+	if !m.startedAt.IsZero() {
+		d.StartedAtMs = m.startedAt.UnixMilli()
+	}
+	if !m.lastExitAt.IsZero() {
+		d.LastExitAtMs = m.lastExitAt.UnixMilli()
+	}
+	m.mu.Unlock()
+	if !d.Running {
+		d.Running = m.isHubReady()
+	}
+	return d
 }
 
 func (m *HubManager) dumpRecentLogs() {

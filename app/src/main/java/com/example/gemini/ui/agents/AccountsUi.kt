@@ -39,6 +39,9 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -122,9 +125,12 @@ fun AccountsButton(
     agyAuth: AgyHubClient.AgyAuthInfo,
     claudeStatus: ClaudeCliStatus?,
     onClick: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    openCode: AgentStatusEntry? = null,
+    codex: AgentStatusEntry? = null,
+    codexEmail: String? = null
 ) {
-    val entries = listOfNotNull(agy, claude)
+    val entries = listOfNotNull(agy, claude, openCode, codex)
     val needsSignIn = entries.any { it.isSignedOut }
     val single = entries.singleOrNull()
     Surface(
@@ -138,12 +144,16 @@ fun AccountsButton(
             Row(horizontalArrangement = Arrangement.spacedBy((-7).dp)) {
                 agy?.let { AccountAvatar(AgentKind.AGY, it, agyAuth.displayName.firstOrNull(), agyAuth.profilePictureUrl?.takeIf { u -> u.isNotBlank() }) }
                 claude?.let { AccountAvatar(AgentKind.CLAUDE, it, claudeStatus?.auth?.email?.firstOrNull()) }
+                openCode?.let { AccountAvatar(AgentKind.OPENCODE, it, null) }
+                codex?.let { AccountAvatar(AgentKind.CODEX, it, codexEmail?.firstOrNull()) }
             }
             Spacer(Modifier.width(7.dp))
             val text = when {
                 needsSignIn -> "Sign in"
                 single?.agent == AgentKind.AGY && single.isReady -> agyAuth.displayName.ifBlank { "Account" }
                 single?.agent == AgentKind.CLAUDE && single.isReady -> claudeStatus?.auth?.email?.substringBefore('@') ?: "Account"
+                single?.agent == AgentKind.OPENCODE && single.isReady -> "OpenCode"
+                single?.agent == AgentKind.CODEX && single.isReady -> codexEmail?.substringBefore('@') ?: "Codex"
                 single != null -> single.label
                 else -> "Accounts"
             }
@@ -172,9 +182,25 @@ fun AccountsDialog(
     onAgyCancelSignIn: () -> Unit,
     onClaudeSignOut: () -> Unit,
     onClaudeSettings: () -> Unit,
-    onDismiss: () -> Unit
+    onDismiss: () -> Unit,
+    openCode: AgentStatusEntry? = null,
+    /** Version, connected providers, model count. */
+    openCodeFacts: List<String> = emptyList(),
+    onOpenCodeSettings: () -> Unit = {},
+    codex: AgentStatusEntry? = null,
+    codexEmail: String? = null,
+    /** Plan, version, usage. */
+    codexFacts: List<String> = emptyList(),
+    onCodexSignOut: () -> Unit = {},
+    onCodexSettings: () -> Unit = {}
 ) {
     val context = LocalContext.current
+    // `agy --version`, asked from the bridge (this phone's or the server's) each time the dialog opens
+    val agyCli by com.example.gemini.data.remote.BridgeInfo.agyCli.collectAsState()
+    LaunchedEffect(Unit) { com.example.gemini.data.remote.BridgeInfo.refreshAgyCli() }
+    val agyVersion = agyCli?.takeIf { it.installed }?.version?.let { v ->
+        Regex("\\d+(\\.\\d+)+\\S*").find(v)?.value ?: v.takeIf { it.isNotBlank() }
+    }
     Dialog(onDismissRequest = onDismiss) {
         Card(
             shape = RoundedCornerShape(24.dp),
@@ -203,8 +229,9 @@ fun AccountsDialog(
                         title = if (entry.isReady) agyAuth.displayName.ifBlank { AgentKind.AGY.label() } else AgentKind.AGY.label(),
                         subtitle = if (entry.isReady) agyAuth.email.ifBlank { null } else entry.detail,
                         facts = if (entry.isReady) listOfNotNull(
-                            agyAuth.userTier.ifBlank { agyAuth.planName }.ifBlank { null }
-                        ) else emptyList()
+                            agyAuth.userTier.ifBlank { agyAuth.planName }.ifBlank { null },
+                            agyVersion?.let { "CLI $it" }
+                        ) else listOfNotNull(agyVersion?.let { "CLI $it" })
                     ) {
                         when {
                             entry.isReady -> {
@@ -267,7 +294,76 @@ fun AccountsDialog(
                         }
                     }
                 }
+
+                openCode?.let { entry ->
+                    if (agy != null || claude != null) Spacer(Modifier.height(12.dp))
+                    OpenCodeAccountSection(entry, openCodeFacts, onOpenCodeSettings, onDismiss)
+                }
+
+                codex?.let { entry ->
+                    if (agy != null || claude != null || openCode != null) Spacer(Modifier.height(12.dp))
+                    CodexAccountSection(entry, codexEmail, codexFacts, onCodexSignOut, onCodexSettings, onDismiss)
+                }
             }
+        }
+    }
+}
+
+@Composable
+private fun CodexAccountSection(
+    entry: AgentStatusEntry,
+    email: String?,
+    facts: List<String>,
+    onSignOut: () -> Unit,
+    onSettings: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    AccountSection(
+        entry = entry,
+        avatar = { AccountAvatar(AgentKind.CODEX, entry, email?.firstOrNull(), size = 44.dp) },
+        title = AgentKind.CODEX.label(),
+        subtitle = if (entry.isReady) email ?: "Signed in" else entry.detail,
+        facts = facts
+    ) {
+        if (entry.isReady) {
+            SectionButton("Codex settings", Icons.Outlined.Settings) {
+                onSettings()
+                onDismiss()
+            }
+            SectionButton("Sign out", Icons.AutoMirrored.Outlined.Logout, danger = true) { onSignOut() }
+        } else {
+            entry.action?.let {
+                SectionButton(it.label, primary = AgentKind.CODEX.accent()) {
+                    it.onClick()
+                    onDismiss()
+                }
+            }
+            if (!entry.pending) SectionButton("Codex settings", Icons.Outlined.Settings) {
+                onSettings()
+                onDismiss()
+            }
+        }
+    }
+}
+
+@Composable
+private fun OpenCodeAccountSection(entry: AgentStatusEntry, facts: List<String>, onSettings: () -> Unit, onDismiss: () -> Unit) {
+    AccountSection(
+        entry = entry,
+        avatar = { AccountAvatar(AgentKind.OPENCODE, entry, null, size = 44.dp) },
+        title = AgentKind.OPENCODE.label(),
+        subtitle = if (entry.isReady) "No sign-in: each provider uses its own API key (free models need none)." else entry.detail,
+        facts = facts
+    ) {
+        if (!entry.isReady) entry.action?.let {
+            SectionButton(it.label, primary = AgentKind.OPENCODE.accent()) {
+                it.onClick()
+                onDismiss()
+            }
+        }
+        SectionButton(if (entry.isReady) "Providers & settings" else "OpenCode settings", Icons.Outlined.Settings) {
+            onSettings()
+            onDismiss()
         }
     }
 }
@@ -355,7 +451,7 @@ private fun SectionButton(
     onClick: () -> Unit
 ) {
     val color = when {
-        danger -> Color(0xFFEF4444)
+        danger -> com.example.gemini.theme.AppColors.danger
         primary != null -> primary
         else -> MaterialTheme.colorScheme.onSurface.copy(alpha = 0.8f)
     }
